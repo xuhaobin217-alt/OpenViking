@@ -37,7 +37,7 @@ export function dshWorkerSpec({ config, task, policy, authority }) {
 // The worker turns of one data directory, run as leases on its shared client.
 export class DshWorkerPool {
   /** @param options.client - a running `DshSessionClient` (SPEC §5.3). */
-  constructor({ client, config = {}, limit = DSH_WORKER_DEFAULT_CONCURRENCY, logger = null, book = null } = {}) {
+  constructor({ client, config = {}, limit = DSH_WORKER_DEFAULT_CONCURRENCY, logger = null, book = null, ensureClient = null } = {}) {
     if (!client || typeof client.lease !== 'function') throw new TypeError('a DSH worker pool needs a session client with lease()');
     this.client = client;
     this.config = config;
@@ -45,6 +45,10 @@ export class DshWorkerPool {
     this.limit = dshWorkerConcurrency({ dshWorkerConcurrency: limit });
     this.active = 0;
     this.waiting = [];
+    // Starts the shared client on the first worker turn of an instance that
+    // did not boot on DSH (a worker-only instance starts no process at boot).
+    this.ensureClient = typeof ensureClient === 'function' ? ensureClient : null;
+    this.ensuring = null;
     // The one session book: lease reuse, durable task sessions and the owner
     // fence between turns. The pool keeps no session map of its own.
     this.book = book ?? new DshSessionBook({ client, logger });
@@ -107,6 +111,16 @@ export class DshWorkerPool {
     this.logger?.warn?.('dsh_worker_connection_lost', { error: error?.message ?? String(error) });
   }
 
+  // Bring the shared client up before a turn leases it, and let the daemon
+  // re-check a migration it has not accepted yet (a client can be running
+  // while its settings migration still refuses). Concurrent turns share one
+  // check; the daemon's ensure is a no-op once the client is ready.
+  async _ensureStarted() {
+    if (!this.ensureClient) return;
+    this.ensuring ??= Promise.resolve().then(() => this.ensureClient()).finally(() => { this.ensuring = null; });
+    await this.ensuring;
+  }
+
   // The open lease of a task's current session, restoring that session when
   // the process has not seen it yet. The turn also claims the task's ledger
   // row, so a late write from an older turn cannot replace this one.
@@ -164,6 +178,21 @@ export class DshWorkerPool {
       }
       // A stopped client is a process that is gone (or being restarted): the
       // same passing failure as a lost connection, not the task's verdict.
+      // Caller-supplied ensureClient runs on every turn, not only while the
+      // client is stopped: a client can be running while its settings
+      // migration still refuses, and the daemon must check it before work.
+      if (this.ensureClient) {
+        try {
+          await this._ensureStarted();
+        } catch (error) {
+          if (control.stopped) return { text: '', error: 'stopped' };
+          return {
+            text: '', error: `dsh client failed to start: ${error?.message ?? String(error)}`,
+            connectionLost: isDshConnectionLost(error) || !this.client.running,
+          };
+        }
+        if (control.stopped) return { text: '', error: 'stopped' };
+      }
       if (!this.client.running) {
         return { text: '', error: `dsh client is ${this.client.stateName ?? 'stopped'}`, connectionLost: true };
       }
