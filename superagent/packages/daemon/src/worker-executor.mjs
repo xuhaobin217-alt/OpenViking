@@ -20,6 +20,7 @@ import { AGENT_TERMINATED } from './agy-runtime.mjs';
 import { PI_MCP_EXTENSION, PI_SHELL_MAX_S, piCommand, piShellTimeoutEnv, piToolArgs } from './pi-runtime.mjs';
 import { claudeIsolationSettings, codexConfigFile, codexIsolationArgs, piIsolationArgs, prepareAgyGeminiDir, traexConfigFile } from './ov-isolation.mjs';
 import { safeError } from './logger.mjs';
+import { isEventStreamLossText } from './notices.mjs';
 import { RUNTIME_CATALOG, RUNTIME_IDS, classifyModelError } from './runtime-catalog.mjs';
 import { turnFailure } from './runtime-input.mjs';
 import { TASK_INPUT_EVENTS, taskInputHookCommand } from './task-input-hook.mjs';
@@ -57,8 +58,12 @@ function tail(text, chars = 1_500) {
   return value.length > chars ? value.slice(-chars) : value;
 }
 
-// A failed turn the scheduler should retry on the same runtime.
+// A failed turn the scheduler should retry on the same runtime. An event-stream
+// gap embeds raw seq numbers that can match the transient status regex
+// (429/5xx), so unless the turn really lost its connection, a gap is final:
+// retrying could repeat tool side effects DSH already performed.
 function isTransient(error, failure, connectionLost, stopped) {
+  if (isEventStreamLossText(error) && !connectionLost) return false;
   return Boolean(!stopped && error && (connectionLost || TRANSIENT.test(error) || classifyModelError(failure).retryable));
 }
 
