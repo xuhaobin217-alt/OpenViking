@@ -61,7 +61,7 @@ export class DshSessionClient {
   constructor({
     launch, handshake = {}, logger = null, timeouts = {}, recycleSealedSessions = DSH_RECYCLE_SEALED_SESSIONS,
     spawnChild = spawn, initialize = true, helloMethods = DSH_BRIDGE_DAEMON_METHODS,
-    helloMismatch = 'incompatible DSH SDK bridge: the ovsa/session/bind, abandon and release methods are required',
+    helloMismatch = 'incompatible DSH SDK bridge: bridge v5 with protocol ovsa-session/1 and the ovsa/session/bind, abandon and release methods are required',
     killOnTimeout = false, onSpawn = null,
   } = {}) {
     if (!launch || !Array.isArray(launch.args)) throw new Error('dsh client requires launch args');
@@ -229,7 +229,11 @@ export class DshSessionClient {
     // rejection from becoming an unhandled one when hello answers first.
     helloRequest.catch(() => {});
     const hello = this.loadFailure ? await Promise.race([helloRequest, this.loadFailure]) : await helloRequest;
-    if (!bridgeHelloSupports(hello, this.helloMethods)) throw new Error(this.helloMismatch);
+    if (!bridgeHelloSupports(hello, this.helloMethods)) {
+      const error = new Error(this.helloMismatch);
+      error.code = DSH_ERROR_CODES.protocolUnsupported;
+      throw error;
+    }
     if (this.initialize) await this._call(DSH_METHODS.initialize, { approvalRequests: true, ...this.handshake }, this.timeouts.startTimeoutMs);
     this.loadFailure = null;
     this.serverInfo = hello;

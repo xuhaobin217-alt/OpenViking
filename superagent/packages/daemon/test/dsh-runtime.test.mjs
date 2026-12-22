@@ -9,7 +9,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { supportsFileModes } from '../src/platform/index.mjs';
 import {
-  DSH_BRIDGE_CLI_METHODS, DSH_BRIDGE_DAEMON_METHODS, DSH_BRIDGE_PATH, DSH_BRIDGE_VERSION,
+  DSH_BRIDGE_CLI_METHODS, DSH_BRIDGE_DAEMON_METHODS, DSH_BRIDGE_PATH, DSH_BRIDGE_VERSION, DSH_PROTOCOL,
   DSH_DEFAULT_MODEL, DSH_EFFORTS, DSH_INSTALL_COMMAND, DSH_LEGACY_PROFILE, DSH_MINIMUM,
   DSH_NOT_READY_CODE, DSH_TESTED, assertDshNodeVersion, assertSupportedDshVersion,
   bridgeHelloSupports, isDshNotReady, retryDshNotReady,
@@ -230,7 +230,8 @@ test('patch file is private JSON-compatible YAML with an absolute bridge', t => 
 
 test('bridge handshake requires the id, the current bridge version and every method the caller uses', () => {
   const hello = (overrides = {}) => ({
-    bridge: 'superagent-dsh-bridge', version: DSH_BRIDGE_VERSION, methods: [...DSH_BRIDGE_CLI_METHODS], ...overrides,
+    bridge: 'superagent-dsh-bridge', version: DSH_BRIDGE_VERSION, protocol: DSH_PROTOCOL,
+    methods: [...DSH_BRIDGE_CLI_METHODS], ...overrides,
   });
   assert.equal(bridgeHelloSupports(hello(), DSH_BRIDGE_DAEMON_METHODS), true);
   assert.equal(bridgeHelloSupports(hello(), DSH_BRIDGE_CLI_METHODS), true);
@@ -239,6 +240,11 @@ test('bridge handshake requires the id, the current bridge version and every met
   // The previous release ships the previous surface; it must be refused, not
   // silently degraded.
   assert.equal(bridgeHelloSupports(hello({ version: DSH_BRIDGE_VERSION - 1 }), DSH_BRIDGE_DAEMON_METHODS), false);
+  // v5 must also name the OVSA protocol: a v4 hello (no protocol) and a
+  // mismatched protocol are refused even when the methods are present.
+  assert.equal(bridgeHelloSupports(hello({ protocol: undefined }), DSH_BRIDGE_DAEMON_METHODS), false);
+  assert.equal(bridgeHelloSupports(hello({ protocol: { name: 'ovsa-session', version: 2 } }), DSH_BRIDGE_DAEMON_METHODS), false);
+  assert.equal(bridgeHelloSupports(hello({ protocol: { name: 'other', version: 1 } }), DSH_BRIDGE_DAEMON_METHODS), false);
   assert.equal(bridgeHelloSupports(hello({ methods: ['session/steer', 'session/cancel'] }), DSH_BRIDGE_DAEMON_METHODS), false);
   // The daemon subset is satisfied by the CLI superset.
   assert.ok(DSH_BRIDGE_DAEMON_METHODS.every(method => DSH_BRIDGE_CLI_METHODS.includes(method)));
