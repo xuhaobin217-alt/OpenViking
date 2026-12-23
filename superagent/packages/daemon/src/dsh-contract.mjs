@@ -161,9 +161,26 @@ export const DSH_NOTIFICATIONS = Object.freeze({
   sessionEvent: 'session.event',
   sessionStatus: 'session.status',
   sessionEventPlugin: 'session/event',
+  agentStatus: 'agent/status',
   subagentStarted: 'subagent.started',
   subagentFinished: 'subagent.finished',
   approvalRequest: 'approval/request',
+});
+
+// S1 wire events. The translate whitelist is the only event set that becomes
+// `ovsa/session/event`; drop types never consume an OVSA sequence number.
+export const DSH_OVSA_EVENT_TYPES = Object.freeze([
+  'user/message', 'assistant/message', 'tool/call', 'tool/result', 'turn/end',
+]);
+export const DSH_OVSA_NOTIFICATIONS = Object.freeze({
+  event: 'ovsa/session/event',
+  status: 'ovsa/session/status',
+  gap: 'ovsa/session/gap',
+});
+export const DSH_OVSA_GAP_REASONS = Object.freeze({
+  translateFailed: 'translate_failed',
+  serializeFailed: 'serialize_failed',
+  oversized: 'oversized',
 });
 
 export const DSH_SESSION_BIND_METHOD = DSH_METHODS.bind;
@@ -345,8 +362,12 @@ export function isDshConnectionLost(error) {
     || DSH_CONNECTION_LOST_MESSAGE.test(String(error?.message ?? ''));
 }
 
+// The bridge owns the one case stock reports without a code (`unknown SDK
+// session:`): it answers `SESSION_NOT_FOUND`, so a caller reads the code first
+// and keeps the text regex only for the stock messages that never carry one.
 export function isDshSessionLost(error) {
-  return DSH_SESSION_LOST_MESSAGE.test(String(error?.message ?? ''));
+  return dshErrorCode(error) === DSH_ERROR_CODES.sessionNotFound
+    || DSH_SESSION_LOST_MESSAGE.test(String(error?.message ?? ''));
 }
 
 export function dshExitCode(error) {

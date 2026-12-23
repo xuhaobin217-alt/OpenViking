@@ -13,6 +13,7 @@ import {
   DSH_BRIDGE_CLI_METHODS, DSH_BRIDGE_DAEMON_METHODS, DSH_BRIDGE_ID, DSH_BRIDGE_PATH,
   DSH_BRIDGE_ROW_ID, DSH_BRIDGE_VERSION, DSH_DISABLED_HOST_ROWS, DSH_FRAME_LIMIT_BYTES,
   DSH_ERROR_CODES, DSH_METHODS, DSH_METHOD_OWNER, DSH_MINIMUM, DSH_MODULES_SERVICE, DSH_NODE_MINIMUM,
+  DSH_OVSA_EVENT_TYPES, DSH_OVSA_GAP_REASONS, DSH_OVSA_NOTIFICATIONS,
   DSH_PROTOCOL, FORWARDED_NATIVE_METHODS,
   DSH_NOT_READY_CODE, DSH_NOTIFICATIONS, DSH_OVERLAY_FILENAME, DSH_PRESET_IDS,
   DSH_SESSION_ABANDON_METHOD, DSH_SESSION_ROLES, DSH_SESSION_SERVICE, DSH_SESSIONS_PATH,
@@ -33,6 +34,8 @@ import { DSH_SETTINGS_NS as SETTINGS_NAMESPACE, dshSettingsRequest } from '../sr
 import { DshSettingsClient } from '../src/dsh-settings-api.mjs';
 import { MAX_FRAME_BYTES, DshBridgeFramer, NOT_READY_CODE, createBridgeHandlers } from '../src/dsh-bridge/protocol.mjs';
 import { applyDshTurnEvent, dshTurnState, dshTurnTerminal, dshTurnOutcome } from '../src/dsh-turn.mjs';
+import { DshEventStream } from '../src/dsh-event-stream.mjs';
+import { ovsaPayload } from './dsh-ovsa-fixture.mjs';
 import { DshLeaseTransport, createDshDriver } from '../src/runtime/drivers/dsh.mjs';
 import { MODEL_ERROR_KINDS, classifyModelError } from '../src/runtime-catalog.mjs';
 
@@ -42,6 +45,23 @@ const daemonSource = path.join(superagentRoot, 'packages', 'daemon', 'src');
 const fixturePath = path.join(here, 'fixtures', 'dsh-0.3.0-rc.1-turn.json');
 const quiet = { debug() {}, info() {}, warn() {}, error() {} };
 const flush = () => new Promise(resolve => setImmediate(resolve));
+const TRANSLATE_EVENTS = new Set(DSH_OVSA_EVENT_TYPES);
+
+// Map the captured native DSH events to the OVSA frames the S1 bridge sends:
+// dense seq per session starting at 1, sourceSeq = DSH event.seq, normalized
+// payload from the same schema mapping (test helper; the wire suite owns the
+// production mapper).
+function ovsaFromCaptured(events, sessionId, startSeq = 1) {
+  let seq = startSeq;
+  return events.filter(event => TRANSLATE_EVENTS.has(event.type)).map(event => ({
+    sessionId,
+    seq: seq++,
+    sourceSeq: event.seq,
+    turnId: event.type === 'user/message' ? null : (event.data?.turn ?? null),
+    type: event.type,
+    payload: ovsaPayload(event.type, event.data ?? {}),
+  }));
+}
 
 // Replay one captured frame list through the real worker pool. The prompt
 // answer names the message the session must report consuming, and the worker
@@ -50,21 +70,23 @@ async function replayWorkerTurn(t, { frames, sessionId, messageId, prompt, confi
   const events = frames
     .filter(entry => entry.dir === 'dsh->daemon' && entry.method === DSH_NOTIFICATIONS.sessionEvent)
     .map(entry => JSON.parse(JSON.stringify(entry.frame.params.event)));
+  const ovsaEvents = ovsaFromCaptured(events, sessionId);
   const lease = {
     spec: null, sessionId, state: 'new', calls: [], notifications: new Set(),
+    eventStream: new DshEventStream({ sessionId }),
     async open() { this.state = 'open'; return { sessionId }; },
     async resume() { this.state = 'open'; return { sessionId }; },
     async release() { this.state = 'sealed'; },
     async setAuthority() { return {}; },
     onNotification(fn) { this.notifications.add(fn); return () => this.notifications.delete(fn); },
     emit(event) {
-      const params = { sessionId, event };
-      for (const fn of this.notifications) fn({ method: 'session.event', params });
+      if (!this.eventStream.observeEvent(event)) return;
+      for (const fn of this.notifications) fn({ method: DSH_OVSA_NOTIFICATIONS.event, params: event });
     },
     request(method, params) {
       this.calls.push({ method, params });
       if (method === DSH_METHODS.prompt) {
-        for (const event of events) this.emit(event);
+        for (const event of ovsaEvents) this.emit(event);
         return Promise.resolve({ messageId });
       }
       if (method === DSH_METHODS.wait) return Promise.resolve({});
@@ -100,6 +122,7 @@ const DSH_WIRE_FILES = Object.freeze([
   'packages/daemon/src/dsh-worker.mjs',
   'packages/daemon/src/dsh-bridge.mjs',
   'packages/daemon/src/dsh-bridge/protocol.mjs',
+  'packages/daemon/src/dsh-plugin/events.mjs',
   'packages/daemon/src/dsh-plugin/index.mjs',
   'packages/daemon/src/runtime/drivers/dsh.mjs',
   // The setup probe speaks the same handshake from the CLI package.
@@ -112,6 +135,9 @@ const DSH_WIRE_FILES = Object.freeze([
 ]);
 const DSH_WIRE_LITERALS = Object.freeze([
   ...Object.values(DSH_METHODS),
+  ...Object.values(DSH_OVSA_NOTIFICATIONS),
+  ...Object.values(DSH_OVSA_GAP_REASONS),
+  DSH_NOTIFICATIONS.agentStatus,
   DSH_BRIDGE_ROW_ID,
   DSH_SESSIONS_ROW_ID,
   DSH_SESSION_SERVICE,
@@ -297,6 +323,16 @@ test('the retry code and the notification names are contract values', () => {
   assert.equal(NOT_READY_CODE, DSH_NOT_READY_CODE);
   assert.equal(DSH_NOTIFICATIONS.sessionEvent, 'session.event');
   assert.equal(DSH_NOTIFICATIONS.sessionStatus, 'session.status');
+  assert.equal(DSH_NOTIFICATIONS.agentStatus, 'agent/status');
+  assert.deepEqual(DSH_OVSA_EVENT_TYPES, [
+    'user/message', 'assistant/message', 'tool/call', 'tool/result', 'turn/end',
+  ]);
+  assert.deepEqual(DSH_OVSA_NOTIFICATIONS, {
+    event: 'ovsa/session/event', status: 'ovsa/session/status', gap: 'ovsa/session/gap',
+  });
+  assert.deepEqual(DSH_OVSA_GAP_REASONS, {
+    translateFailed: 'translate_failed', serializeFailed: 'serialize_failed', oversized: 'oversized',
+  });
 });
 
 test('no DSH wire file repeats a contract literal', () => {
@@ -340,9 +376,13 @@ test('the DSH-process modules import only their layer, Node built-ins and the co
   // deliberate change, not a silent slide back into daemon internals.
   const L3_DEBT = new Set(['../dsh-profile.mjs', '../actions/mcp.mjs', '../router-tool-budget.mjs']);
   const plugin = sourceText('packages/daemon/src/dsh-plugin/index.mjs');
-  const pluginAllowed = new Set(['node:path', '../dsh-contract.mjs', ...L3_DEBT]);
+  const pluginAllowed = new Set(['node:path', '../dsh-contract.mjs', './events.mjs', ...L3_DEBT]);
   for (const specifier of importSpecifiers(plugin)) {
     assert.ok(pluginAllowed.has(specifier), `dsh-plugin/index.mjs imports ${specifier}`);
+  }
+  const events = sourceText('packages/daemon/src/dsh-plugin/events.mjs');
+  for (const specifier of importSpecifiers(events)) {
+    assert.equal(specifier, '../dsh-contract.mjs', `dsh-plugin/events.mjs imports ${specifier}`);
   }
 });
 
@@ -386,11 +426,10 @@ test('the captured prompt turn reduces to the same text, usage and session', () 
   const turn = fixture.turns.prompt;
   const sessionId = turn[0].frame.params.sessionId;
   const state = dshTurnState();
-  for (const entry of turn) {
-    if (entry.dir === 'dsh->daemon' && entry.method === DSH_NOTIFICATIONS.sessionEvent) {
-      applyDshTurnEvent(state, entry.frame.params);
-    }
-  }
+  const captured = turn
+    .filter(entry => entry.dir === 'dsh->daemon' && entry.method === DSH_NOTIFICATIONS.sessionEvent)
+    .map(entry => entry.frame.params.event);
+  for (const event of ovsaFromCaptured(captured, sessionId)) applyDshTurnEvent(state, event);
   state.nativeSession = sessionId;
   const outcome = dshTurnOutcome(state);
 
@@ -423,6 +462,7 @@ test('the captured steer turn ends the real driver with the same text and usage'
     sessionId,
     state: 'new',
     notifications: new Set(),
+    eventStream: new DshEventStream({ sessionId }),
     onNotification(fn) { this.notifications.add(fn); return () => this.notifications.delete(fn); },
     async open() {
       this.state = 'open';
@@ -467,7 +507,7 @@ test('the captured steer turn ends the real driver with the same text and usage'
   const transport = new DshLeaseTransport(client);
   transport.onStdout = chunk => driver.receive(chunk);
   await driver.preflight();
-  driver.attach({ write: (text, timeoutMs) => transport.write(text, timeoutMs), trace() {} });
+  driver.attach({ write: (text, timeoutMs) => transport.write(text, timeoutMs), trace() {}, transport });
   await transport.start(
     () => driver.launch({ dir: null, resume: null, model: 'capture-route/capture-model', effort: '',
       systemPrompt: 'CAPTURE POLICY', authorityToken: 'capture-authority' }),
@@ -484,11 +524,12 @@ test('the captured steer turn ends the real driver with the same text and usage'
   assert.ok(steerCall && waitCall, 'the driver sent its steer and its wait');
   assert.deepEqual(steerCall.params, capturedSteer.frame.params);
   assert.deepEqual(waitCall.params, capturedWait.frame.params);
-  for (const entry of turn) {
-    if (entry.dir !== 'dsh->daemon' || entry.method !== DSH_NOTIFICATIONS.sessionEvent) continue;
-    const frame = JSON.parse(JSON.stringify(entry.frame));
-    frame.params.sessionId = sessionId;
-    lease.notify(frame);
+  const capturedEvents = turn
+    .filter(entry => entry.dir === 'dsh->daemon' && entry.method === DSH_NOTIFICATIONS.sessionEvent)
+    .map(entry => entry.frame.params.event);
+  for (const event of ovsaFromCaptured(capturedEvents, sessionId)) {
+    if (!lease.eventStream.observeEvent(event)) continue;
+    lease.notify({ method: DSH_OVSA_NOTIFICATIONS.event, params: event });
   }
   await flush();
   for (const resolve of waits.splice(0)) resolve({});
@@ -613,6 +654,15 @@ test('the error taxonomy is one closed table and classification never guesses', 
     'session abc is already bound',
     'settings conflict',
   ]) assert.equal(isDshSessionLost(new Error(message)), false, message);
+
+  // The one stock message the text regex cannot place (`unknown SDK session:`)
+  // arrives from the bridge as `SESSION_NOT_FOUND`; the code decides whether the
+  // task restarts its session, so a wording change must not lose the signal.
+  assert.equal(isDshSessionLost(Object.assign(new Error('unknown SDK session: abc'),
+    { data: { code: DSH_ERROR_CODES.sessionNotFound } })), true);
+  assert.equal(isDshSessionLost({ code: DSH_ERROR_CODES.sessionNotFound }), true);
+  assert.equal(isDshSessionLost(Object.assign(new Error('session 1 is not loaded'),
+    { data: { code: DSH_ERROR_CODES.sessionNotFound } })), true);
 });
 
 test('the version policy has one definition, and every gate reads it', () => {
