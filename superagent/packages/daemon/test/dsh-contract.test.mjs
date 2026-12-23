@@ -654,6 +654,15 @@ test('the error taxonomy is one closed table and classification never guesses', 
     'session abc is already bound',
     'settings conflict',
   ]) assert.equal(isDshSessionLost(new Error(message)), false, message);
+
+  // The one stock message the text regex cannot place (`unknown SDK session:`)
+  // arrives from the bridge as `SESSION_NOT_FOUND`; the code decides whether the
+  // task restarts its session, so a wording change must not lose the signal.
+  assert.equal(isDshSessionLost(Object.assign(new Error('unknown SDK session: abc'),
+    { data: { code: DSH_ERROR_CODES.sessionNotFound } })), true);
+  assert.equal(isDshSessionLost({ code: DSH_ERROR_CODES.sessionNotFound }), true);
+  assert.equal(isDshSessionLost(Object.assign(new Error('session 1 is not loaded'),
+    { data: { code: DSH_ERROR_CODES.sessionNotFound } })), true);
 });
 
 test('the version policy has one definition, and every gate reads it', () => {
