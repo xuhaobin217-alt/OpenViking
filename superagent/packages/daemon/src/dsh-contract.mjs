@@ -362,8 +362,12 @@ export function isDshConnectionLost(error) {
     || DSH_CONNECTION_LOST_MESSAGE.test(String(error?.message ?? ''));
 }
 
+// The bridge owns the one case stock reports without a code (`unknown SDK
+// session:`): it answers `SESSION_NOT_FOUND`, so a caller reads the code first
+// and keeps the text regex only for the stock messages that never carry one.
 export function isDshSessionLost(error) {
-  return DSH_SESSION_LOST_MESSAGE.test(String(error?.message ?? ''));
+  return dshErrorCode(error) === DSH_ERROR_CODES.sessionNotFound
+    || DSH_SESSION_LOST_MESSAGE.test(String(error?.message ?? ''));
 }
 
 export function dshExitCode(error) {
