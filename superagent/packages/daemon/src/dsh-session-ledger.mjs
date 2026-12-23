@@ -90,7 +90,6 @@ export class DshSessionLedger {
   }
 
   migrate({ legacyDatabasePath = null } = {}) {
-    const existing = this.db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'session_ledger'").get();
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS ledger_meta (
         key TEXT PRIMARY KEY,
@@ -112,10 +111,12 @@ export class DshSessionLedger {
         updated_at_ms INTEGER NOT NULL
       );
     `);
-    if (existing) return; // a ledger we already created; never re-import over live rows
-    // One-time import of task rows a previous daemon persisted in Core's
-    // `session_ledger` table. Router rows are not imported: the router's
-    // session stays in Core's generic meta state, which is its authority.
+    // The import gate is the persisted marker, not the presence of the new
+    // table: a transient failure to read the legacy database must be retried
+    // on the next open. `INSERT OR IGNORE` keeps an existing live row (for
+    // example one published before the marker was written) authoritative.
+    // Router rows are not imported: the router's session stays in Core's
+    // generic meta state, which is its authority.
     if (!legacyDatabasePath || legacyDatabasePath === ':memory:' || this.databasePath === ':memory:') return;
     if (this.db.prepare("SELECT value FROM ledger_meta WHERE key = 'legacy-task-ledger-imported'").get()) return;
     if (!fs.existsSync(legacyDatabasePath)) return;
@@ -128,7 +129,7 @@ export class DshSessionLedger {
       if (rows.length === 0) return;
       this.transaction(() => {
         const insert = this.db.prepare(`
-          INSERT OR REPLACE INTO session_ledger(
+          INSERT OR IGNORE INTO session_ledger(
             scope_key, kind, task_id, session_id, runtime, policy_hash, epoch,
             owner, generation, session_ready, synced_through_seq, updated_at_ms
           ) VALUES (?, 'task', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)

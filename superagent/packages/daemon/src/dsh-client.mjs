@@ -98,7 +98,6 @@ export class DshSessionClient {
     this.leases = new Map();
     this.sealed = new Set();
     this.lostHandlers = new Set();
-    this.serverRequestHandler = null;
     this.queue = Promise.resolve();
     this.expectedExit = false;
     this.recycling = null;
@@ -132,18 +131,6 @@ export class DshSessionClient {
     if (typeof fn !== 'function') throw new TypeError('onConnectionLost requires a function');
     this.lostHandlers.add(fn);
     return () => { this.lostHandlers.delete(fn); };
-  }
-
-  /**
-   * @deprecated Server->client requests (approval, user questions) are owned
-   * and answered by the DSH bridge; no such request reaches this client. Kept
-   * so existing daemon composition code can keep its observer registration
-   * until the generic layer removes it.
-   */
-  onServerRequest(fn) {
-    if (typeof fn !== 'function') throw new TypeError('onServerRequest requires a function');
-    this.serverRequestHandler = fn;
-    return () => { this.serverRequestHandler = null; };
   }
 
   // Lifecycle changes are serialized: two starts spawn one process.

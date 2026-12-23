@@ -194,6 +194,20 @@ test('the bridge identity, rows and services have one definition', () => {
   for (const method of hello.methods) assert.equal(DSH_METHOD_OWNER[method], 'bridge', method);
 });
 
+test('a bridge data.code is authoritative over conflicting prose for lost classification', () => {
+  const conflict = Object.assign(new Error('session x not found: connection lost'), {
+    data: { code: DSH_ERROR_CODES.sessionExists },
+  });
+  assert.equal(isDshSessionLost(conflict), false);
+  assert.equal(isDshConnectionLost(conflict), false);
+  const onlyProse = new Error('session x not found');
+  assert.equal(isDshSessionLost(onlyProse), true);
+  assert.equal(isDshSessionLost(new Error('unknown SDK session: x')), true);
+  assert.equal(isDshConnectionLost(Object.assign(new Error('session x not found'), {
+    data: { code: DSH_ERROR_CODES.connectionLost },
+  })), true);
+});
+
 test('every method the daemon names has an owner, and the caller lists are subsets', () => {
   const names = Object.values(DSH_METHODS);
   assert.equal(new Set(names).size, names.length, 'method names are unique');

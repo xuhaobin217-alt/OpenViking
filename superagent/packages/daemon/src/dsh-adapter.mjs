@@ -189,11 +189,6 @@ export function attachDshRuntime(daemon) {
       store: daemon.store,
       logger: daemon.logger.child({ component: 'dsh-sessions' }),
     });
-    // The client answers the server's own requests with a refusal; only the
-    // fact is recorded, never the request's contents.
-    state.client.onServerRequest((frame) => {
-      daemon.logger.info('dsh_server_request_declined', { method: frame.method });
-    });
     // A process the daemon did not stop is restarted once (SPEC §5.3): the
     // engine and the workers rebuild their sessions on the new process. A
     // second loss stays down until the daemon restarts, rather than looping.

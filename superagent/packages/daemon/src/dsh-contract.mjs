@@ -371,13 +371,25 @@ export function isDshNotReady(error) {
 }
 
 // Whether an error means "the DSH process is gone", never a turn's verdict.
+// An explicit wire `data.code` is authoritative: when the bridge normalized a
+// failure, a conflicting prose message must not flip the classification. Only
+// code-less legacy/local errors fall back to the old text patterns.
+function bridgeDataCode(error) {
+  const code = error?.data?.code;
+  return typeof code === 'string' && code ? code : null;
+}
+
 export function isDshConnectionLost(error) {
+  const dataCode = bridgeDataCode(error);
+  if (dataCode) return dataCode === DSH_ERROR_CODES.connectionLost;
   return dshErrorCode(error) === DSH_ERROR_CODES.connectionLost
     || error?.name === 'DshConnectionLostError'
     || DSH_CONNECTION_LOST_MESSAGE.test(String(error?.message ?? ''));
 }
 
 export function isDshSessionLost(error) {
+  const dataCode = bridgeDataCode(error);
+  if (dataCode) return dataCode === DSH_ERROR_CODES.sessionNotFound;
   return dshErrorCode(error) === DSH_ERROR_CODES.sessionNotFound
     || DSH_SESSION_LOST_MESSAGE.test(String(error?.message ?? ''));
 }

@@ -182,6 +182,65 @@ describe('DSH session ledger file', () => {
     }
   });
 
+  it('retries a legacy import that failed transiently and keeps live rows authoritative', () => {
+    const ledgerPath = path.join(directory, 'state.dsh-session-ledger.sqlite3');
+    const legacyPath = path.join(directory, 'core.sqlite3');
+    // First open: the legacy path is not a database, so the import fails and
+    // nothing is marked imported. The new ledger itself is still created.
+    fs.writeFileSync(legacyPath, 'not a sqlite database');
+    const first = new DshSessionLedger({ databasePath: ledgerPath, legacyDatabasePath: legacyPath });
+    assert.equal(first.getScopedSession('task:t1'), null);
+    first.close();
+
+    // The legacy database becomes readable (e.g. a transient busy/corrupt
+    // copy was repaired). Reopening must retry the import.
+    fs.rmSync(legacyPath);
+    const legacy = new DatabaseSync(legacyPath);
+    legacy.exec(`
+      CREATE TABLE session_ledger (
+        scope_key TEXT PRIMARY KEY, kind TEXT NOT NULL, task_id TEXT, session_id TEXT,
+        runtime TEXT, policy_hash TEXT, epoch INTEGER, owner TEXT, generation INTEGER,
+        session_ready INTEGER, synced_through_seq INTEGER, updated_at_ms INTEGER
+      );
+      INSERT INTO session_ledger VALUES
+        ('task:t1', 'task', 't1', 'legacy-session', 'dsh', NULL, 0, 'old', 2, 1, 0, 1);
+    `);
+    legacy.close();
+
+    const second = new DshSessionLedger({ databasePath: ledgerPath, legacyDatabasePath: legacyPath });
+    try {
+      assert.equal(second.getScopedSession('task:t1').sessionId, 'legacy-session');
+      const marker = second.db.prepare("SELECT value FROM ledger_meta WHERE key = 'legacy-task-ledger-imported'").get();
+      assert.equal(marker?.value, '1');
+    } finally {
+      second.close();
+    }
+
+    // An existing live row is never overwritten by a later retry of the same
+    // legacy rows: force the import gate open again after publishing a newer
+    // session under a fresh owner claim.
+    const third = new DshSessionLedger({ databasePath: ledgerPath, legacyDatabasePath: legacyPath });
+    try {
+      const claim = third.claimScopedSession({ scopeKey: 'task:t1', kind: 'task', taskId: 't1', owner: 'fresh-owner' });
+      assert.equal(third.publishScopedSession(claim, { sessionId: 'live-session' }), true);
+    } finally {
+      third.close();
+    }
+    const fourth = new DshSessionLedger({ databasePath: ledgerPath, legacyDatabasePath: legacyPath });
+    try {
+      fourth.db.prepare("DELETE FROM ledger_meta WHERE key = 'legacy-task-ledger-imported'").run();
+    } finally {
+      fourth.close();
+    }
+    const fifth = new DshSessionLedger({ databasePath: ledgerPath, legacyDatabasePath: legacyPath });
+    try {
+      // Reopen retried the legacy rows with INSERT OR IGNORE; the live row wins.
+      assert.equal(fifth.getScopedSession('task:t1').sessionId, 'live-session');
+    } finally {
+      fifth.close();
+    }
+  });
+
   it('keeps the router and task scopes separate and validates claim input', () => {
     const ledger = new DshSessionLedger({ databasePath: ':memory:' });
     try {
