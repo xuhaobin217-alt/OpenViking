@@ -17,6 +17,7 @@ import {
   assertDshNodeVersion, assertSupportedDshVersion, bridgeHelloSupports, dshCommand, isDshNotReady,
   dshProfilePatchPath, retryDshNotReady, sanitizeDshEnv, writeDshPatch,
 } from '../src/dsh-runtime.mjs';
+import { DSH_TOOL_SURFACE } from '../src/dsh-profile.mjs';
 import { DshBridgeFramer } from '../src/dsh-bridge/protocol.mjs';
 import { terminateProcessTree } from '../src/process-utils.mjs';
 
@@ -204,7 +205,16 @@ try {
   assert.equal(hello.bridge, DSH_BRIDGE_ID);
   assert.equal(hello.version, DSH_BRIDGE_VERSION);
   assert.deepEqual(hello.protocol, DSH_PROTOCOL);
-  assert.deepEqual(hello.capabilities, { events: [], rawEvents: false });
+  assert.deepEqual(hello.capabilities, {
+    events: [],
+    rawEvents: false,
+    tools: [...DSH_TOOL_SURFACE],
+    roles: ['router', 'worker'],
+    features: {
+      steer: true, cancel: true, wait: true, modelSelection: true, settings: true, credentials: true,
+      approval: 'rejected', subagents: 'filtered', mcpClosure: true, skills: true,
+    },
+  });
   assert.deepEqual([...hello.methods].sort(), [...DSH_BRIDGE_CLI_METHODS].sort(),
     'hello must advertise exactly the methods this release routes');
 

@@ -10,8 +10,8 @@ import { dshInvocation } from '../../../managed-dsh.cjs';
 import { spawn, spawnDetached, terminateProcessTree } from './platform/index.mjs';
 import { JsonRpcPeer } from './runtime/jsonrpc-peer.mjs';
 import {
-  DSH_BRIDGE_ROW_ID, DSH_ERROR_CODES, DSH_FRAME_LIMIT_BYTES, DSH_METHODS, DSH_NOTIFICATIONS,
-  DSH_SESSIONS_ROW_ID, isDshConnectionLost,
+  DSH_BRIDGE_ROW_ID, DSH_ERROR_CODES, DSH_FRAME_LIMIT_BYTES, DSH_METHODS, DSH_SESSIONS_ROW_ID,
+  isDshConnectionLost,
 } from './dsh-contract.mjs';
 import {
   DSH_BRIDGE_DAEMON_METHODS, DSH_SESSION_ABANDON_METHOD, DSH_SESSION_AUTHORITY_METHOD,
@@ -134,7 +134,12 @@ export class DshSessionClient {
     return () => { this.lostHandlers.delete(fn); };
   }
 
-  /** Observe (and answer) the server's own requests, e.g. approval prompts. */
+  /**
+   * @deprecated Server->client requests (approval, user questions) are owned
+   * and answered by the DSH bridge; no such request reaches this client. Kept
+   * so existing daemon composition code can keep its observer registration
+   * until the generic layer removes it.
+   */
   onServerRequest(fn) {
     if (typeof fn !== 'function') throw new TypeError('onServerRequest requires a function');
     this.serverRequestHandler = fn;
@@ -264,7 +269,9 @@ export class DshSessionClient {
         throw error;
       }
     }
-    if (this.initialize) await this._call(DSH_METHODS.initialize, { approvalRequests: true, ...this.handshake }, this.timeouts.startTimeoutMs);
+    // The bridge owns approval handling and enables stock approvalRequests
+    // itself; the daemon only supplies the OVSA initialization fields.
+    if (this.initialize) await this._call(DSH_METHODS.initialize, this.handshake, this.timeouts.startTimeoutMs);
     this.loadFailure = null;
     this.serverInfo = hello;
     return hello;
@@ -308,15 +315,9 @@ export class DshSessionClient {
   }
 
   _dispatch(frame) {
-    if (frame.id !== undefined && frame.method) {
-      // Unattended: a permission prompt is a decline, every other request refused.
-      const reply = frame.method === DSH_NOTIFICATIONS.approvalRequest
-        ? { result: { outcome: 'rejected' } }
-        : { error: { code: -32601, message: 'Unsupported unattended request' } };
-      try { this.peer?.respond(frame.id, reply); } catch {}
-      try { this.serverRequestHandler?.(frame); } catch {}
-      return;
-    }
+    // Server->client requests are answered by the bridge and never reach the
+    // daemon; a frame with an id here is not a daemon-owned notification.
+    if (frame.id !== undefined) return;
     if (typeof frame.method !== 'string') return;
     // S1: only OVSA notifications are routed to a lease. Native `session.event`,
     // `session.status`, `subagent.*` and anything else are ignored (the

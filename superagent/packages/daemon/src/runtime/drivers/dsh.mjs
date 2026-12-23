@@ -217,10 +217,12 @@ export function createDshDriver({ config, logger, host, timeouts, probe }) {
   function onMessage(attached, frame) {
     if (!live(link, attached)) return;
     if (frame.id !== undefined) {
-      host.interactionDeclined(frame.method);
-      attached.peer.respond(frame.id, frame.method === 'approval/request'
-        ? { result: { outcome: 'rejected' } }
-        : { error: { code: -32601, message: 'Unsupported unattended request' } });
+      // The bridge owns every server->client request (approval included); if
+      // an unattended one ever leaks through to a lease, refuse it generically
+      // without special-casing any DSH method.
+      try {
+        attached.peer.respond(frame.id, { error: { code: -32601, message: 'Unsupported unattended request' } });
+      } catch {}
       return;
     }
     if (frame.params?.sessionId !== attached.sessionId) return;

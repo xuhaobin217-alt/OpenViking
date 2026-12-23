@@ -50,7 +50,8 @@ const VERSION = process.env.FAKE_DSH_VERSION || '0.3.0-rc.1';
 const CREDENTIAL_REF = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const NOT_READY_CODE = -32002;
 const METHODS = Object.freeze([
-  'session/steer', 'session/cancel', 'session/wait',
+  'session/steer', 'session/cancel', 'session/prompt', 'session/wait',
+  'session/resume', 'session/working-directory/get', 'initialize', 'shutdown',
   'superagent/llm/models', 'superagent/llm/model/info', 'superagent/session/model/select',
   'superagent/settings/describe', 'superagent/settings/mutate',
   'superagent/credentials/set', 'superagent/credentials/unset',
@@ -60,6 +61,17 @@ const PROTOCOL = Object.freeze({ name: 'ovsa-session', version: 1 });
 // The five translated event types the S1 bridge advertises when the hello
 // requests `{capabilities:{events:true}}`.
 const OVSA_EVENTS = Object.freeze(['user/message', 'assistant/message', 'tool/call', 'tool/result', 'turn/end']);
+// Mirrors dsh-profile.dshToolSurface() for a bash host; fake-dsh is copied to a
+// temp bin directory and executed stand-alone, so it cannot import the profile.
+const TOOLS = Object.freeze([
+  'read', 'read_image', 'bash', 'job_output', 'job_list', 'job_kill', 'skill', 'write', 'edit',
+  'glob', 'grep', 'web_search', 'todo_write', 'subagent', 'list_subagent_models', 'send_message',
+  'list_agents', 'interrupt_agent', 'apply_patch', 'wait_agent',
+]);
+const FEATURES = Object.freeze({
+  steer: true, cancel: true, wait: true, modelSelection: true, settings: true, credentials: true,
+  approval: 'rejected', subagents: 'filtered', mcpClosure: true, skills: true,
+});
 const SETTINGS_NS = 'llm-pi-ai';
 // Methods that resolve a DSH service, so they can be refused before the boot
 // completes exactly like the real bridge's NOT_READY answer.
@@ -207,24 +219,60 @@ export function settingsErrorCode(error, message) {
   return typeof error?.code === 'string' && error.code ? error.code : 'SETTINGS_INVALID';
 }
 
+const STOCK_ERROR_CODES = Object.freeze([
+  [/is not initialized\b/i, 'NOT_INITIALIZED'],
+  [/unknown\s+(?:SDK\s+)?session\b/i, 'SESSION_NOT_FOUND'],
+  [/\bsession[^\n]{0,120}(?:not found|does not exist|no longer exists|missing|is not loaded|is not open|is not bound)\b/i, 'SESSION_NOT_FOUND'],
+  [/\balready open\b|\balready exists\b|\balready bound\b/i, 'SESSION_EXISTS'],
+  [/\b(?:is sealed|sealed while opening|was abandoned|is abandoned)\b/i, 'SESSION_BUSY'],
+  [/cannot be resumed directly|cannot override permissions[^\n]{0,160}already restored|already restored by a reminder/i, 'INVALID_PARAMS'],
+  [/unknown [^\n]{0,100}parameter/i, 'INVALID_PARAMS'],
+  [/\b(?:requires|must be|must not be)\b[^\n]{0,120}\b(?:string|boolean|integer|number|array|object|non-empty|positive|integer|safe integer)\b/i, 'INVALID_PARAMS'],
+  [/no adapter registered for provider|unsupported settings namespace|does not support reasoning effort|timeZone must be|valid IANA Area\/Location/i, 'INVALID_PARAMS'],
+]);
+
+function errorCodeForMessage(message, error) {
+  if (error?.name === 'TypeError') return 'INVALID_PARAMS';
+  for (const [pattern, code] of STOCK_ERROR_CODES) if (pattern.test(message)) return code;
+  return undefined;
+}
+
 export function bridgeErrorFrame(error, method) {
   const message = error instanceof Error ? error.message : String(error);
-  if (Number.isSafeInteger(error?.code)) {
-    return { code: error.code, message, ...(error?.data === undefined ? {} : { data: error.data }) };
-  }
-  const stringCode = typeof error?.code === 'string' && error.code ? error.code : undefined;
-  const mapped = method.startsWith('superagent/settings/') ? settingsErrorCode(error, message) : stringCode;
   const detail = error?.data;
   const data = detail !== null && typeof detail === 'object' && !Array.isArray(detail) ? { ...detail } : {};
+  if (detail !== undefined && (detail === null || typeof detail !== 'object' || Array.isArray(detail))) {
+    data.detail = detail;
+  }
+  const existingCode = typeof data.code === 'string' && data.code ? data.code : undefined;
+  const isSettings = method.startsWith('superagent/settings/');
+  const stringCode = typeof error?.code === 'string' && error.code ? error.code : undefined;
+  let numeric = Number.isSafeInteger(error?.code) ? error.code : null;
+  let mapped;
+  if (existingCode !== undefined) mapped = existingCode;
+  else if (numeric !== null) mapped = undefined;
+  else mapped = isSettings ? settingsErrorCode(error, message) : stringCode;
+  if (mapped === undefined) {
+    const stockCode = errorCodeForMessage(message, error);
+    if (stockCode !== undefined) {
+      mapped = stockCode;
+      numeric = null;
+    } else if (numeric === -32602) {
+      mapped = 'INVALID_PARAMS';
+    } else if (numeric === null) {
+      mapped = 'BRIDGE_ERROR';
+      numeric = -32603;
+    } else {
+      mapped = 'BRIDGE_ERROR';
+    }
+  }
   if (mapped !== undefined) data.code = mapped;
   if (mapped === 'SETTINGS_CONFLICT') {
     if (Number.isSafeInteger(error?.expected)) data.expected = error.expected;
     if (Number.isSafeInteger(error?.actual)) data.actual = error.actual;
   }
-  if (detail !== undefined && (detail === null || typeof detail !== 'object' || Array.isArray(detail))) {
-    data.detail = detail;
-  }
-  return { code: -32603, message, ...(Object.keys(data).length === 0 ? {} : { data }) };
+  if (numeric === null) numeric = mapped === 'INVALID_PARAMS' ? -32602 : -32603;
+  return { code: numeric, message, ...(Object.keys(data).length === 0 ? {} : { data }) };
 }
 
 function parseCredentials(text) {
@@ -495,7 +543,13 @@ function main() {
       subscribed = params?.capabilities?.events === true;
       return {
         bridge: 'superagent-dsh-bridge', version: 5, protocol: PROTOCOL, methods: [...METHODS],
-        capabilities: { events: subscribed ? [...OVSA_EVENTS] : [], rawEvents: false },
+        capabilities: {
+          events: subscribed ? [...OVSA_EVENTS] : [],
+          rawEvents: false,
+          tools: [...TOOLS],
+          roles: ['router', 'worker'],
+          features: { ...FEATURES },
+        },
       };
     },
     'superagent/settings/describe': (params) => {

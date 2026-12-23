@@ -104,8 +104,14 @@ export const DSH_ERROR_CODES = Object.freeze({
   // above keep their S1 names until the separate rename change.
   protocolUnsupported: 'PROTOCOL_UNSUPPORTED',
   sessionNotFound: 'SESSION_NOT_FOUND',
+  sessionExists: 'SESSION_EXISTS',
+  sessionBusy: 'SESSION_BUSY',
   notInitialized: 'NOT_INITIALIZED',
   invalidParams: 'INVALID_PARAMS',
+  frameTooLarge: 'FRAME_TOO_LARGE',
+  eventsLost: 'EVENTS_LOST',
+  eventsOutOfOrder: 'EVENTS_OUT_OF_ORDER',
+  bridgeError: 'BRIDGE_ERROR',
 });
 
 // The SDK's LF-framed line bound (SPEC §5.1). The daemon reads, the bridge
@@ -149,12 +155,12 @@ export const DSH_METHOD_OWNER = Object.freeze(Object.fromEntries([
   [DSH_METHODS.settingsMutate, 'bridge'],
   [DSH_METHODS.credentialsSet, 'bridge'],
   [DSH_METHODS.credentialsUnset, 'bridge'],
-  [DSH_METHODS.prompt, 'stock'],
+  [DSH_METHODS.prompt, 'bridge'],
   [DSH_METHODS.wait, 'bridge'],
-  [DSH_METHODS.resume, 'stock'],
-  [DSH_METHODS.workingDirectoryGet, 'stock'],
-  [DSH_METHODS.initialize, 'stock'],
-  [DSH_METHODS.shutdown, 'stock'],
+  [DSH_METHODS.resume, 'bridge'],
+  [DSH_METHODS.workingDirectoryGet, 'bridge'],
+  [DSH_METHODS.initialize, 'bridge'],
+  [DSH_METHODS.shutdown, 'bridge'],
 ]));
 
 export const DSH_NOTIFICATIONS = Object.freeze({
@@ -188,25 +194,25 @@ export const DSH_SESSION_ABANDON_METHOD = DSH_METHODS.abandon;
 export const DSH_SESSION_AUTHORITY_METHOD = DSH_METHODS.authority;
 export const DSH_SESSION_RELEASE_METHOD = DSH_METHODS.release;
 export const DSH_BRIDGE_DAEMON_METHODS = Object.freeze([
-  DSH_METHODS.steer, DSH_METHODS.cancel,
+  DSH_METHODS.steer, DSH_METHODS.cancel, DSH_METHODS.prompt, DSH_METHODS.wait,
+  DSH_METHODS.resume, DSH_METHODS.workingDirectoryGet,
   DSH_METHODS.models, DSH_METHODS.modelInfo, DSH_METHODS.modelSelect,
   DSH_METHODS.bind, DSH_METHODS.abandon, DSH_METHODS.authority, DSH_METHODS.release,
-  DSH_METHODS.wait,
-]);
-export const DSH_BRIDGE_CLI_METHODS = Object.freeze([
-  ...DSH_BRIDGE_DAEMON_METHODS,
   DSH_METHODS.settingsDescribe, DSH_METHODS.settingsMutate,
   DSH_METHODS.credentialsSet, DSH_METHODS.credentialsUnset,
+  DSH_METHODS.initialize, DSH_METHODS.shutdown,
 ]);
+// The CLI/control handshake speaks the same complete OVSA method set the
+// daemon does; a subset handshake would let a bridge omit a method the CLI
+// or control path invokes later.
+export const DSH_BRIDGE_CLI_METHODS = DSH_BRIDGE_DAEMON_METHODS;
 
-// Methods the daemon still sends and the stock server answers: the bridge
-// forwards only this explicit, short-lived whitelist. Every other method is
-// either handled by the bridge or refused with -32601; nothing else reaches
-// stock. Delete each entry when that method is absorbed.
-export const FORWARDED_NATIVE_METHODS = Object.freeze([
-  DSH_METHODS.prompt, DSH_METHODS.resume,
-  DSH_METHODS.workingDirectoryGet, DSH_METHODS.initialize, DSH_METHODS.shutdown,
-]);
+// Every daemon-visible method is answered by the bridge (20/20). The bridge
+// still proxies several of them to stock internally, but stock no longer owns
+// any method on the wire and no request is forwarded without bridge validation
+// and normalization. The retired whitelists stay as empty aliases for callers
+// and tests that still import them.
+export const FORWARDED_NATIVE_METHODS = Object.freeze([]);
 
 // Schema §0 name for the same binding table; kept as an alias.
 export const DSH_UPSTREAM_METHODS = FORWARDED_NATIVE_METHODS;
@@ -342,7 +348,7 @@ const NOT_READY_BACKOFF_MS = Object.freeze([100, 200, 400]);
 const NOT_READY_CEILING_MS = 3_000;
 const DSH_CONNECTION_LOST_MESSAGE = /dsh (?:exited|connection lost|disconnected)|connection lost|socket hang up/i;
 // "session" near the phrase: "method not found" or "provider not found" must not
-const DSH_SESSION_LOST_MESSAGE = /(?:session[^\n]{0,120}(?:does not exist|not found|no longer exists|missing)|\b(?:unknown|missing|no such|no)\s+session\b)/i;
+const DSH_SESSION_LOST_MESSAGE = /(?:session[^\n]{0,120}(?:does not exist|not found|no longer exists|missing|is not loaded|is not open|is not bound)|\b(?:unknown|missing|no such|no)\s+(?:SDK\s+)?session\b)/i;
 const DSH_EXIT_MESSAGE = /dsh exited \(code ([^,)]+)/;
 
 export function dshErrorCode(error) {
@@ -363,7 +369,8 @@ export function isDshConnectionLost(error) {
 }
 
 export function isDshSessionLost(error) {
-  return DSH_SESSION_LOST_MESSAGE.test(String(error?.message ?? ''));
+  return dshErrorCode(error) === DSH_ERROR_CODES.sessionNotFound
+    || DSH_SESSION_LOST_MESSAGE.test(String(error?.message ?? ''));
 }
 
 export function dshExitCode(error) {

@@ -3,6 +3,7 @@
 // S1 wire layer: the five translate payloads, OVSA seq/gap allocation, the
 // bridge event hub (hello subscription, ordered writes, native notification
 // filtering, bounded output and disconnect) against the real bridge transport.
+import { expectedBridgeCapabilities } from './dsh-capabilities-fixture.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -424,7 +425,7 @@ test('hello keeps events default-off until a client requests capabilities.events
   const hello = h.frames()[0].result;
   assert.equal(hello.version, 5);
   assert.deepEqual(hello.protocol, DSH_PROTOCOL);
-  assert.deepEqual(hello.capabilities, { events: [], rawEvents: false });
+  assert.deepEqual(hello.capabilities, expectedBridgeCapabilities([]));
   assert.equal(h.events.isSubscribed(), false);
   assert.deepEqual(h.events.notify(DSH_OVSA_NOTIFICATIONS.event, { sessionId: 's', seq: 1 }), {
     ok: false, reason: 'not_subscribed',
@@ -437,11 +438,12 @@ test('hello keeps events default-off until a client requests capabilities.events
 });
 
 test('a subscribed hello advertises the five OVSA types and filters stock notifications', async t => {
+  const logs = quietConsoleError(t);
   const h = bridgeHarness(t);
   h.input.write(request(DSH_METHODS.hello, { capabilities: { events: true, rawEvents: true } }, 'h1'));
   await until(() => h.frames().length === 1, 'hello response');
   const hello = h.frames()[0].result;
-  assert.deepEqual(hello.capabilities, { events: [...DSH_OVSA_EVENT_TYPES], rawEvents: false });
+  assert.deepEqual(hello.capabilities, expectedBridgeCapabilities(DSH_OVSA_EVENT_TYPES));
   assert.equal(h.events.isSubscribed(), true);
   // The four OVSA-replaced notifications and other stock notifications are filtered.
   h.stockNotify('session.event', { sessionId: 's', event: { type: 'user/message', seq: 0, data: { id: 'u' } } });
@@ -457,15 +459,25 @@ test('a subscribed hello advertises the five OVSA types and filters stock notifi
   assert.deepEqual(h.events.notify(DSH_OVSA_NOTIFICATIONS.gap, {
     sessionId: 's', fromSeq: 2, toSeq: 2, reason: 'translate_failed',
   }), { ok: true });
-  // A server->client request has an id and is not a notification: it still passes.
-  h.stockWrite({ jsonrpc: '2.0', id: 'srv-1', method: 'approval/request', params: { sessionId: 's', toolName: 'bash' } });
-  await until(() => h.frames().length === 5, 'OVSA frames and the server request');
+  // Server->client requests are owned by the bridge: approval is declined
+  // locally, every other unattended request is refused with -32601, and none
+  // of them reaches the daemon.
+  h.stockWrite({ jsonrpc: '2.0', id: 'srv-1', method: 'approval/request', params: { sessionId: 's', toolName: 'bash', callId: 'tool-secret' } });
+  h.stockWrite({ jsonrpc: '2.0', id: 'srv-2', method: 'user-question/ask', params: { sessionId: 's', questions: [] } });
+  h.stockWrite({ jsonrpc: '2.0', id: 'srv-3', method: 'future/interactive', params: { sessionId: 's' } });
+  await until(() => h.forwardedLines().filter(line => /"id":"srv-/.test(line)).length === 3, 'server request answers');
   assert.deepEqual(h.frames().slice(1).map(frame => frame.method ?? `id:${frame.id}`), [
-    'ovsa/session/event', 'ovsa/session/status', 'ovsa/session/gap', 'approval/request',
+    'ovsa/session/event', 'ovsa/session/status', 'ovsa/session/gap',
   ]);
-  assert.deepEqual(h.frames()[4], {
-    jsonrpc: '2.0', id: 'srv-1', method: 'approval/request', params: { sessionId: 's', toolName: 'bash' },
-  });
+  const answers = h.forwardedLines().map(line => JSON.parse(line)).filter(frame => /^srv-/.test(String(frame.id)));
+  assert.deepEqual(answers, [
+    { jsonrpc: '2.0', id: 'srv-1', result: { outcome: 'rejected' } },
+    { jsonrpc: '2.0', id: 'srv-2', error: { code: -32601, message: 'Unsupported unattended request' } },
+    { jsonrpc: '2.0', id: 'srv-3', error: { code: -32601, message: 'Unsupported unattended request' } },
+  ]);
+  assert.ok(logs.some(line => line.includes('declined approval/request')));
+  assert.equal(logs.join('\n').includes('tool-secret'), false, 'approval payload and call ids never reach stderr');
+  assert.ok(logs.some(line => line.includes('refused server request user-question/ask')));
   assert.equal(h.outputText().includes('session.event'), false);
   assert.equal(h.outputText().includes('session.status'), false);
   assert.equal(h.outputText().includes('subagent.'), false);
@@ -645,14 +657,13 @@ test('input EOF releases a pending wait response and clears pending work', async
 test('createBridgeHandlers only advertises OVSA events when given the bridge event hub', () => {
   const base = { ctx: { get() {} }, agents: new Map(), createUserMessage };
   const withoutHub = createBridgeHandlers(base);
-  assert.deepEqual(withoutHub[DSH_METHODS.hello]({ capabilities: { events: true } }).capabilities, {
-    events: [], rawEvents: false,
-  });
+  assert.deepEqual(withoutHub[DSH_METHODS.hello]({ capabilities: { events: true } }).capabilities,
+    expectedBridgeCapabilities([]));
   const events = createBridgeEvents();
   const withHub = createBridgeHandlers({ ...base, events });
-  assert.deepEqual(withHub[DSH_METHODS.hello]({ capabilities: { events: true } }).capabilities, {
-    events: [...DSH_OVSA_EVENT_TYPES], rawEvents: false,
-  });
+  assert.deepEqual(withHub[DSH_METHODS.hello]({ capabilities: { events: true } }).capabilities,
+    expectedBridgeCapabilities(DSH_OVSA_EVENT_TYPES));
   assert.equal(events.isSubscribed(), true);
-  assert.deepEqual(withHub[DSH_METHODS.hello]({}).capabilities, { events: [...DSH_OVSA_EVENT_TYPES], rawEvents: false });
+  assert.deepEqual(withHub[DSH_METHODS.hello]({}).capabilities,
+    expectedBridgeCapabilities(DSH_OVSA_EVENT_TYPES));
 });

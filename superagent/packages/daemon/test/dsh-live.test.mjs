@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0
 // Bridge v2 against a real dsh child process.
 
+import { expectedBridgeCapabilities } from './dsh-capabilities-fixture.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -134,7 +135,7 @@ describe('live dsh bridge without a provider key', { skip: liveSkip }, () => {
     assert.equal(hello.bridge, DSH_BRIDGE_ID);
     assert.equal(hello.version, DSH_BRIDGE_VERSION);
     assert.deepEqual(hello.protocol, DSH_PROTOCOL);
-    assert.deepEqual(hello.capabilities, { events: [], rawEvents: false });
+    assert.deepEqual(hello.capabilities, expectedBridgeCapabilities([]));
     assert.ok(Array.isArray(hello.methods));
     assert.ok(hello.methods.includes('session/wait'), 'session/wait is bridge-absorbed in v5');
     assert.equal(new Set(hello.methods).size, hello.methods.length, 'method names are unique');

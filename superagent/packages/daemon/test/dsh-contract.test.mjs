@@ -9,6 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { expectedBridgeCapabilities } from './dsh-capabilities-fixture.mjs';
 import {
   DSH_BRIDGE_CLI_METHODS, DSH_BRIDGE_DAEMON_METHODS, DSH_BRIDGE_ID, DSH_BRIDGE_PATH,
   DSH_BRIDGE_ROW_ID, DSH_BRIDGE_VERSION, DSH_DISABLED_HOST_ROWS, DSH_FRAME_LIMIT_BYTES,
@@ -19,6 +20,7 @@ import {
   DSH_SESSION_ABANDON_METHOD, DSH_SESSION_ROLES, DSH_SESSION_SERVICE, DSH_SESSIONS_PATH,
   DSH_SESSIONS_ROW_ID, DSH_SETTINGS_NS, DSH_TESTED,
   DSH_SETTINGS_METHOD_PREFIX, DSH_SETTINGS_OPERATIONS, DSH_STOCK_METHODS, DSH_STOCK_SERVER_ROW_ID,
+  DSH_UPSTREAM_METHODS,
   dshErrorCode, dshExitCode, isDshConnectionLost, isDshNotReady, isDshSessionLost, isTestedDshVersion,
   normalizeDshBindSpec,
 } from '../src/dsh-contract.mjs';
@@ -185,7 +187,7 @@ test('the bridge identity, rows and services have one definition', () => {
   assert.equal(hello.bridge, DSH_BRIDGE_ID);
   assert.equal(hello.version, DSH_BRIDGE_VERSION);
   assert.deepEqual(hello.protocol, DSH_PROTOCOL);
-  assert.deepEqual(hello.capabilities, { events: [], rawEvents: false });
+  assert.deepEqual(hello.capabilities, expectedBridgeCapabilities([]));
   const advertised = Object.keys(handlers).filter(method => method !== DSH_METHODS.hello).sort();
   assert.deepEqual([...hello.methods].sort(), advertised);
   for (const method of DSH_BRIDGE_CLI_METHODS) assert.ok(hello.methods.includes(method), method);
@@ -198,16 +200,20 @@ test('every method the daemon names has an owner, and the caller lists are subse
   assert.deepEqual([...new Set(names)].sort(), Object.keys(DSH_METHOD_OWNER).sort());
 
   const ownedBy = side => Object.entries(DSH_METHOD_OWNER).filter(([, owner]) => owner === side).map(([method]) => method);
-  for (const method of DSH_BRIDGE_DAEMON_METHODS) assert.equal(DSH_METHOD_OWNER[method], 'bridge', method);
+  // W1: every daemon-visible method is bridge-owned; stock answers none of them
+  // on the wire. The retired forwarded/stock lists are empty aliases.
+  assert.deepEqual(ownedBy('stock'), []);
+  assert.equal(ownedBy('bridge').length, names.length, 'every daemon-visible method belongs to the bridge');
+  assert.equal(DSH_METHOD_OWNER[DSH_METHODS.hello], 'bridge');
+  assert.equal(FORWARDED_NATIVE_METHODS.length, 0);
+  assert.equal(DSH_STOCK_METHODS, FORWARDED_NATIVE_METHODS, 'the old stock list is the retired empty alias');
+  assert.equal(DSH_UPSTREAM_METHODS, FORWARDED_NATIVE_METHODS);
+  const advertised = Object.values(DSH_METHODS).filter(method => method !== DSH_METHODS.hello).sort();
+  assert.deepEqual([...DSH_BRIDGE_DAEMON_METHODS].sort(), advertised);
   assert.equal(new Set(DSH_BRIDGE_DAEMON_METHODS).size, DSH_BRIDGE_DAEMON_METHODS.length);
-  assert.deepEqual(DSH_BRIDGE_CLI_METHODS.slice(0, DSH_BRIDGE_DAEMON_METHODS.length), DSH_BRIDGE_DAEMON_METHODS);
-  for (const method of DSH_STOCK_METHODS) assert.equal(DSH_METHOD_OWNER[method], 'stock', method);
-  assert.equal(DSH_STOCK_METHODS, FORWARDED_NATIVE_METHODS, 'the old stock list is the forwarded whitelist alias');
-  assert.deepEqual([...FORWARDED_NATIVE_METHODS].sort(), [
-    DSH_METHODS.prompt, DSH_METHODS.resume, DSH_METHODS.workingDirectoryGet,
-    DSH_METHODS.initialize, DSH_METHODS.shutdown,
-  ].sort());
-  assert.equal(FORWARDED_NATIVE_METHODS.includes(DSH_METHODS.wait), false);
+  assert.deepEqual([...DSH_BRIDGE_CLI_METHODS].sort(), advertised);
+  assert.equal(new Set(DSH_BRIDGE_CLI_METHODS).size, DSH_BRIDGE_CLI_METHODS.length);
+  for (const method of DSH_BRIDGE_DAEMON_METHODS) assert.equal(DSH_METHOD_OWNER[method], 'bridge', method);
   for (const method of DSH_BRIDGE_CLI_METHODS) assert.ok(ownedBy('bridge').includes(method), method);
   // A method is answered by exactly one side, so a caller never needs a
   // fallback: the owner table is a partition of the names in DSH_METHODS.
@@ -359,8 +365,12 @@ test('the DSH-process modules import only their layer, Node built-ins and the co
   ];
   for (const file of bridgeFiles) {
     const top = file === 'packages/daemon/src/dsh-bridge.mjs';
+    // L3 debt: the protocol advertises the profile's native tool surface, so it
+    // reads `DSH_TOOL_SURFACE` from dsh-profile (the same import the plugin
+    // already needs). It is a read-only declaration, not a runtime dependency.
     const allowed = specifier => specifier.startsWith('node:')
       || specifier === (top ? './dsh-contract.mjs' : '../dsh-contract.mjs')
+      || (!top && specifier === '../dsh-profile.mjs')
       // The top-level module may load the bridge's own files, nothing else in
       // the daemon source tree; a directory member may load its siblings.
       || (top
@@ -403,8 +413,13 @@ test('the captured 0.3.0-rc.1 turn still matches the live contract', () => {
 
   const handlers = createBridgeHandlers({ ctx: { get() {} }, agents: new Map(), createUserMessage() {} });
   const advertised = Object.keys(handlers).filter(method => method !== DSH_METHODS.hello).sort();
-  assert.deepEqual(advertised, [...fixture.bridge.methods, DSH_METHODS.wait].sort(),
-    'the current surface is the captured v4 surface plus the absorbed session/wait');
+  const absorbedAfterCapture = [
+    DSH_METHODS.wait, DSH_METHODS.prompt, DSH_METHODS.resume,
+    DSH_METHODS.workingDirectoryGet, DSH_METHODS.initialize, DSH_METHODS.shutdown,
+  ];
+  assert.deepEqual(advertised, [...new Set([...fixture.bridge.methods, ...absorbedAfterCapture])].sort(),
+    'the current surface is the captured v4 surface plus the six absorbed methods');
+  assert.equal(advertised.length, 19);
 
   const requests = fixture.frames.filter(entry => entry.dir === 'daemon->dsh').map(entry => entry.method);
   assert.deepEqual(requests, [
@@ -640,6 +655,12 @@ test('the error taxonomy is one closed table and classification never guesses', 
     assert.equal(isDshSessionLost(new Error(message)), false, message);
   }
 
+  // W1: data.code is the primary contract; text is only a compatibility
+  // fallback and now also recognises the stock `unknown SDK session:` wording.
+  assert.equal(isDshSessionLost({ data: { code: DSH_ERROR_CODES.sessionNotFound } }), true);
+  assert.equal(isDshSessionLost({ code: -32603, data: { code: DSH_ERROR_CODES.sessionNotFound } }), true);
+  assert.equal(isDshSessionLost({ data: { code: DSH_ERROR_CODES.sessionExists } }), false);
+  assert.equal(isDshSessionLost(new Error('unknown SDK session: abc')), true);
   for (const message of [
     'session abc does not exist',
     'unknown session: abc',
@@ -647,6 +668,8 @@ test('the error taxonomy is one closed table and classification never guesses', 
     'missing session record',
     'no session found',
     'SDK session is not found',
+    'session is not loaded: abc',
+    'OVSA session abc is not bound',
   ]) assert.equal(isDshSessionLost(new Error(message)), true, message);
   for (const message of [
     'SDK session is already open or opening: abc',

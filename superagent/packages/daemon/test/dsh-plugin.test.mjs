@@ -494,3 +494,26 @@ test('a bound root session emits OVSA events with contiguous seq; drops and stat
     sessionId: 'worker2', seq: 1, sourceSeq: 9, turnId: null, type: 'user/message', payload: { id: 'u7' },
   });
 });
+
+test('bind, authority and release failures carry the OVSA data.code the bridge maps', async t => {
+  const h = await harness(t);
+  const failure = (run) => {
+    try { run(); } catch (error) { return error; }
+    throw new Error('expected the session operation to fail');
+  };
+  h.sessions.bind({ sessionId: 'dup', spec: h.spec('worker') });
+  assert.equal(failure(() => h.sessions.bind({ sessionId: 'dup', spec: h.spec('worker') })).code, 'SESSION_EXISTS');
+  // Same attempt on a sealed record is busy; a bad spec/attempt is invalid params.
+  h.sessions.bind({ sessionId: 'sealed', attempt: 'a1', spec: h.spec('worker') });
+  await h.sessions.release('sealed');
+  assert.equal(failure(() => h.sessions.bind({ sessionId: 'sealed', attempt: 'a1', spec: h.spec('worker') })).code, 'SESSION_BUSY');
+  assert.equal(failure(() => h.sessions.bind({ sessionId: 'bad-spec', spec: h.spec('manager') })).code, 'INVALID_PARAMS');
+  assert.equal(failure(() => h.sessions.bind({ sessionId: 'bad-attempt', attempt: 7, spec: h.spec('worker') })).code, 'INVALID_PARAMS');
+  // An abandoned attempt is busy, not reusable.
+  h.sessions.bind({ sessionId: 'gone', attempt: 'a2', spec: h.spec('worker') });
+  await h.sessions.abandon('gone', 'a2');
+  assert.equal(failure(() => h.sessions.bind({ sessionId: 'gone', attempt: 'a2', spec: h.spec('worker') })).code, 'SESSION_BUSY');
+  assert.equal(failure(() => h.sessions.setAuthority({ sessionId: 'missing', authority: 'x' })).code, 'SESSION_NOT_FOUND');
+  assert.equal(failure(() => h.sessions.release('missing')).code, 'SESSION_NOT_FOUND');
+  assert.equal(failure(() => h.sessions.setAuthority({ sessionId: 'dup', authority: ' ' })).code, 'INVALID_PARAMS');
+});

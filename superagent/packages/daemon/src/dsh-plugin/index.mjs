@@ -7,7 +7,7 @@
 
 import { createMcpHandler } from '../actions/mcp.mjs';
 import {
-  DSH_MODULES_SERVICE, DSH_NOTIFICATIONS, DSH_PRESET_IDS, DSH_SESSION_SERVICE,
+  DSH_ERROR_CODES, DSH_MODULES_SERVICE, DSH_NOTIFICATIONS, DSH_PRESET_IDS, DSH_SESSION_SERVICE,
   DSH_SESSIONS_ROW_ID, normalizeDshBindAttempt, normalizeDshBindSpec, sameDshBindSpec,
 } from '../dsh-contract.mjs';
 import { routerShellRefusal } from '../dsh-profile.mjs';
@@ -24,6 +24,28 @@ const MCP_TOOL_PREFIX = 'mcp__personal_agent__';
 const MCP_LIST_TIMEOUT_MS = 30_000;
 
 export const normalizeBindSpec = normalizeDshBindSpec;
+
+const codedError = (code, message) => Object.assign(new Error(message), { code });
+const invalidParams = message => codedError(DSH_ERROR_CODES.invalidParams, message);
+const sessionNotFound = message => codedError(DSH_ERROR_CODES.sessionNotFound, message);
+const sessionExists = message => codedError(DSH_ERROR_CODES.sessionExists, message);
+const sessionBusy = message => codedError(DSH_ERROR_CODES.sessionBusy, message);
+
+function normalizeAttempt(value) {
+  try {
+    return normalizeDshBindAttempt(value);
+  } catch (error) {
+    throw invalidParams(error.message);
+  }
+}
+
+function normalizeSpec(value) {
+  try {
+    return normalizeDshBindSpec(value);
+  } catch (error) {
+    throw invalidParams(error.message);
+  }
+}
 
 export async function apply(ctx) {
   const modules = ctx.get(DSH_MODULES_SERVICE);
@@ -72,28 +94,28 @@ export async function apply(ctx) {
 
   function bind(params) {
     const sessionId = typeof params?.sessionId === 'string' ? params.sessionId.trim() : '';
-    if (!sessionId) throw new Error('ovsa/session/bind requires a non-empty sessionId');
-    const attempt = normalizeDshBindAttempt(params?.attempt);
+    if (!sessionId) throw invalidParams('ovsa/session/bind requires a non-empty sessionId');
+    const attempt = normalizeAttempt(params?.attempt);
     const existing = binds.get(sessionId);
     if (existing) {
       if (attempt && existing.attempt === attempt) {
-        if (existing.closed) throw new Error(`OVSA session ${sessionId} is sealed`);
-        const spec = normalizeDshBindSpec(params?.spec);
+        if (existing.closed) throw sessionBusy(`OVSA session ${sessionId} is sealed`);
+        const spec = normalizeSpec(params?.spec);
         if (!sameDshBindSpec(existing.spec, spec)) {
-          throw new Error(`OVSA session ${sessionId} bind attempt ${attempt} conflicts with its bound spec`);
+          throw invalidParams(`OVSA session ${sessionId} bind attempt ${attempt} conflicts with its bound spec`);
         }
         return { sessionId, role: spec.role, reused: true };
       }
-      throw new Error(`OVSA session ${sessionId} is already bound`);
+      throw sessionExists(`OVSA session ${sessionId} is already bound`);
     }
     if (wasAbandoned(sessionId, attempt)) {
-      throw new Error(`OVSA session ${sessionId} bind attempt ${attempt} was abandoned`);
+      throw sessionBusy(`OVSA session ${sessionId} bind attempt ${attempt} was abandoned`);
     }
     // A session the native server already owns cannot change role in place.
     if (ctx.get('agents')?.get?.(sessionId) !== undefined) {
-      throw new Error(`OVSA session ${sessionId} already exists`);
+      throw sessionExists(`OVSA session ${sessionId} already exists`);
     }
-    const spec = normalizeDshBindSpec(params?.spec);
+    const spec = normalizeSpec(params?.spec);
     binds.set(sessionId, { sessionId, spec, closed: false, releasing: null, abort: new AbortController(),
       budget: spec.role === 'router' ? new RouterToolBudget(ROUTER_WORK_TOOL_BUDGET) : null,
       agent: null, authority: spec.authority, attempt,
@@ -104,12 +126,12 @@ export async function apply(ctx) {
 
   function setAuthority(params) {
     const sessionId = typeof params?.sessionId === 'string' ? params.sessionId.trim() : '';
-    if (!sessionId) throw new Error('ovsa/session/authority requires a non-empty sessionId');
+    if (!sessionId) throw invalidParams('ovsa/session/authority requires a non-empty sessionId');
     const rec = binds.get(sessionId);
-    if (!rec) throw new Error(`OVSA session ${sessionId} is not bound`);
-    if (rec.closed) throw new Error(`OVSA session ${sessionId} is sealed`);
+    if (!rec) throw sessionNotFound(`OVSA session ${sessionId} is not bound`);
+    if (rec.closed) throw sessionBusy(`OVSA session ${sessionId} is sealed`);
     const authority = typeof params?.authority === 'string' ? params.authority.trim() : '';
-    if (!authority) throw new Error('ovsa/session/authority requires a non-empty authority');
+    if (!authority) throw invalidParams('ovsa/session/authority requires a non-empty authority');
     rec.authority = authority;
     rec.endpoint.authority = authority;
     return { sessionId, authority: 'current' };
@@ -119,7 +141,7 @@ export async function apply(ctx) {
   // descendants; the daemon recycles the process later. Idempotent.
   function release(sessionId) {
     const rec = binds.get(sessionId);
-    if (!rec) throw new Error(`OVSA session ${sessionId} is not bound`);
+    if (!rec) throw sessionNotFound(`OVSA session ${sessionId} is not bound`);
     if (rec.releasing) return rec.releasing;
     rec.closed = true;
     eventStream.reset(sessionId);
@@ -140,8 +162,8 @@ export async function apply(ctx) {
   // A bind whose agent exists cannot be removed safely (its guards and tool
   async function abandon(sessionId, attempt) {
     const id = typeof sessionId === 'string' ? sessionId.trim() : '';
-    if (!id) throw new Error('ovsa/session/abandon requires a non-empty sessionId');
-    const fence = normalizeDshBindAttempt(attempt);
+    if (!id) throw invalidParams('ovsa/session/abandon requires a non-empty sessionId');
+    const fence = normalizeAttempt(attempt);
     const rec = binds.get(id);
     if (!rec) {
       rememberAbandoned(id, fence);
