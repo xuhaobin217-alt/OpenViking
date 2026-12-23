@@ -10,9 +10,14 @@ import { PassThrough, Writable } from 'node:stream';
 import { pathToFileURL } from 'node:url';
 import {
   DSH_BRIDGE_ID, DSH_BRIDGE_VERSION, DSH_ERROR_CODES, DSH_FRAME_LIMIT_BYTES, DSH_METHODS,
-  DSH_NOT_READY_CODE, DSH_OVSA_EVENT_TYPES, DSH_OVSA_GAP_REASONS, DSH_OVSA_NOTIFICATIONS, DSH_PROTOCOL,
+  DSH_NOT_READY_CODE, DSH_NOTIFICATIONS, DSH_OVSA_EVENT_TYPES, DSH_OVSA_GAP_REASONS,
+  DSH_OVSA_NOTIFICATIONS, DSH_PRESET_IDS, DSH_PROTOCOL,
   DSH_SESSION_SERVICE, DSH_SETTINGS_METHOD_PREFIX, DSH_SETTINGS_NS, FORWARDED_NATIVE_METHODS,
 } from '../dsh-contract.mjs';
+// The hello/initialize capability manifest publishes the exact native tool
+// surface OVSA exposes through the DSH-side overlay (single source: the
+// profile declaration; the bridge imports it read-only).
+import { DSH_TOOL_SURFACE } from '../dsh-profile.mjs';
 
 export const BRIDGE_ID = DSH_BRIDGE_ID;
 export const BRIDGE_VERSION = DSH_BRIDGE_VERSION;
@@ -73,28 +78,53 @@ export function createBridgeEvents() {
   };
 }
 
-const invalid = message => new DshBridgeError(-32602, message);
-// New methods carry the target INVALID_PARAMS code without changing the shape
-// of the existing -32602 sites in this probe.
-const invalidParams = message => new DshBridgeError(-32602, message, { code: DSH_ERROR_CODES.invalidParams });
+// Every bridge validation failure is -32602 with the OVSA `data.code`; there is
+// no bare numeric path for callers to fall back onto.
+const invalid = message => new DshBridgeError(-32602, message, { code: DSH_ERROR_CODES.invalidParams });
+const invalidParams = invalid;
 const notReady = service => new DshBridgeError(NOT_READY_CODE, `${service} is not ready`, {
   code: DSH_ERROR_CODES.notReady, service,
 });
 
-// Stock reports session/wait failures as plain messages. Only the two known
-// cases are normalized; every other stock failure keeps its message, code and
-// data and is never turned into "idle".
-const WAIT_ERROR_CODES = Object.freeze([
-  [/^unknown SDK session:/, DSH_ERROR_CODES.sessionNotFound],
-  [/^SDK server is not initialized\b/, DSH_ERROR_CODES.notInitialized],
+// Stock reports failures as plain messages (its SDK server has no structured
+// code taxonomy on the wire yet). The bridge is the one owner of this mapping;
+// daemon/worker decisions read `data.code`, never raw DSH prose. Keep these
+// patterns anchored to stock's documented messages and ordered from most
+// specific to least; unknown failures become the generic BRIDGE_ERROR.
+const STOCK_ERROR_CODES = Object.freeze([
+  [/is not initialized\b/i, DSH_ERROR_CODES.notInitialized],
+  [/unknown\s+(?:SDK\s+)?session\b/i, DSH_ERROR_CODES.sessionNotFound],
+  [/\bsession[^\n]{0,120}(?:not found|does not exist|no longer exists|missing|is not loaded|is not open|is not bound)\b/i, DSH_ERROR_CODES.sessionNotFound],
+  [/\balready open\b|\balready exists\b|\balready bound\b/i, DSH_ERROR_CODES.sessionExists],
+  [/\b(?:is sealed|sealed while opening|was abandoned|is abandoned)\b/i, DSH_ERROR_CODES.sessionBusy],
+  [/cannot be resumed directly|cannot override permissions[^\n]{0,160}already restored|already restored by a reminder/i, DSH_ERROR_CODES.invalidParams],
+  [/unknown [^\n]{0,100}parameter/i, DSH_ERROR_CODES.invalidParams],
+  [/\b(?:requires|must be|must not be)\b[^\n]{0,120}\b(?:string|boolean|integer|number|array|object|non-empty|positive|integer|safe integer)\b/i, DSH_ERROR_CODES.invalidParams],
+  [/no adapter registered for provider|unsupported settings namespace|does not support reasoning effort|timeZone must be|valid IANA Area\/Location/i, DSH_ERROR_CODES.invalidParams],
 ]);
 
-function waitError(error) {
+const dataObject = value => (value !== null && typeof value === 'object' && !Array.isArray(value) ? { ...value } : {});
+
+function errorCodeForMessage(message, error) {
+  if (error?.name === 'TypeError') return DSH_ERROR_CODES.invalidParams;
+  for (const [pattern, code] of STOCK_ERROR_CODES) if (pattern.test(message)) return code;
+  return undefined;
+}
+
+// Attach `data.code` to a stock/proxy rejection once, preserving an existing
+// structured code such as the bridge's own CONNECTION_LOST on a pending wait.
+function mappedBridgeError(error) {
+  if (typeof error?.data?.code === 'string' && error.data.code) return error;
+  if (typeof error?.code === 'string' && error.code) return error;
   const message = error instanceof Error ? error.message : String(error);
-  const mapped = WAIT_ERROR_CODES.find(([pattern]) => pattern.test(message))?.[1];
+  const mapped = errorCodeForMessage(message, error);
   if (mapped === undefined) return error;
-  const data = error?.data !== null && typeof error?.data === 'object' && !Array.isArray(error.data) ? error.data : {};
-  return new DshBridgeError(-32603, message, { ...data, code: mapped });
+  const data = dataObject(error?.data);
+  return new DshBridgeError(
+    mapped === DSH_ERROR_CODES.invalidParams ? -32602 : -32603,
+    message,
+    { ...data, code: mapped },
+  );
 }
 
 // DSH reports settings failures as plain `Error`s whose only signal is the message,
@@ -110,25 +140,47 @@ function settingsErrorCode(error, message) {
   return typeof error?.code === 'string' && error.code ? error.code : DSH_ERROR_CODES.settingsInvalid;
 }
 
-// Project a thrown value onto a JSON-RPC error object. Numeric codes pass
+// Project a thrown value onto a JSON-RPC error object. A numeric code with a
+// `data.code` already set is a classified bridge error and passes through
+// unchanged (NOT_READY, INVALID_PARAMS, CONNECTION_LOST, ...). Everything else
+// gets exactly one OVSA code: plugin/bridge string codes are preserved, stock
+// messages are mapped, and the remainder is BRIDGE_ERROR.
 export function bridgeErrorFrame(error, method = '') {
   const message = error instanceof Error ? error.message : String(error);
-  if (Number.isSafeInteger(error?.code)) {
-    return { code: error.code, message, ...(error?.data === undefined ? {} : { data: error.data }) };
-  }
-  const stringCode = typeof error?.code === 'string' && error.code ? error.code : undefined;
-  const mapped = method.startsWith(DSH_SETTINGS_METHOD_PREFIX) ? settingsErrorCode(error, message) : stringCode;
   const detail = error?.data;
-  const data = detail !== null && typeof detail === 'object' && !Array.isArray(detail) ? { ...detail } : {};
+  const data = dataObject(detail);
+  if (detail !== undefined && (detail === null || typeof detail !== 'object' || Array.isArray(detail))) {
+    data.detail = detail;
+  }
+  const existingCode = typeof data.code === 'string' && data.code ? data.code : undefined;
+  const isSettings = method.startsWith(DSH_SETTINGS_METHOD_PREFIX);
+  const stringCode = typeof error?.code === 'string' && error.code ? error.code : undefined;
+  let numeric = Number.isSafeInteger(error?.code) ? error.code : null;
+  let mapped;
+  if (existingCode !== undefined) mapped = existingCode;
+  else if (numeric !== null) mapped = undefined;
+  else mapped = isSettings ? settingsErrorCode(error, message) : stringCode;
+  if (mapped === undefined) {
+    const stockCode = errorCodeForMessage(message, error);
+    if (stockCode !== undefined) {
+      mapped = stockCode;
+      numeric = null;
+    } else if (numeric === -32602) {
+      mapped = DSH_ERROR_CODES.invalidParams;
+    } else if (numeric === null) {
+      mapped = DSH_ERROR_CODES.bridgeError;
+      numeric = -32603;
+    } else {
+      mapped = DSH_ERROR_CODES.bridgeError;
+    }
+  }
   if (mapped !== undefined) data.code = mapped;
   if (mapped === DSH_ERROR_CODES.settingsConflict) {
     if (Number.isSafeInteger(error?.expected)) data.expected = error.expected;
     if (Number.isSafeInteger(error?.actual)) data.actual = error.actual;
   }
-  if (detail !== undefined && (detail === null || typeof detail !== 'object' || Array.isArray(detail))) {
-    data.detail = detail;
-  }
-  return { code: -32603, message, ...(Object.keys(data).length === 0 ? {} : { data }) };
+  if (numeric === null) numeric = mapped === DSH_ERROR_CODES.invalidParams ? -32602 : -32603;
+  return { code: numeric, message, ...(Object.keys(data).length === 0 ? {} : { data }) };
 }
 
 const requireService = (ctx, name) => {
@@ -142,7 +194,11 @@ const sessionAgent = (agents, sessionId) => {
   const id = typeof sessionId === 'string' ? sessionId.trim() : '';
   if (!id) throw invalid('sessionId must be a non-empty string');
   const agent = agents.get(id);
-  if (!agent) throw invalid(`session is not loaded: ${id}`);
+  if (!agent) {
+    throw new DshBridgeError(-32603, `session is not loaded: ${id}`, {
+      code: DSH_ERROR_CODES.sessionNotFound,
+    });
+  }
   return agent;
 };
 
@@ -207,6 +263,35 @@ async function credentialPresence(credentials, ref) {
   }
 }
 
+// The OVSA feature/capability manifest advertised in hello and returned by
+// initialize. This is the plugin's side of "complete session toolset": methods
+// are in `hello.methods`, translated event types in `capabilities.events`, the
+// native tool surface and role presets are declared here, and fixed policy
+// guarantees (approval is rejected locally, subagent streams are filtered,
+// MCP closure and skills are attached per session) are stated explicitly.
+const BRIDGE_FEATURES = Object.freeze({
+  steer: true,
+  cancel: true,
+  wait: true,
+  modelSelection: true,
+  settings: true,
+  credentials: true,
+  approval: 'rejected',
+  subagents: 'filtered',
+  mcpClosure: true,
+  skills: true,
+});
+
+function bridgeCapabilities(eventsHub) {
+  return {
+    events: eventsHub?.isSubscribed?.() === true ? [...DSH_OVSA_EVENT_TYPES] : [],
+    rawEvents: false,
+    tools: [...DSH_TOOL_SURFACE],
+    roles: Object.keys(DSH_PRESET_IDS),
+    features: { ...BRIDGE_FEATURES },
+  };
+}
+
 // advertised list cannot drift from what the bridge answers.
 export function createBridgeHandlers({
   ctx = {}, agents, createUserMessage, proxy = null, events = null,
@@ -227,6 +312,28 @@ export function createBridgeHandlers({
     const id = text(params?.sessionId);
     if (!id) throw invalidParams('sessionId must be a non-empty string');
     return id;
+  };
+  const assertKnownKeys = (params, allowed, label) => {
+    for (const key of Object.keys(params)) {
+      if (!allowed.has(key)) throw invalid(`unknown ${label} parameter ${JSON.stringify(key)}`);
+    }
+  };
+  const requireProxy = (method) => {
+    if (typeof proxy !== 'function') {
+      throw new DshBridgeError(-32603, `${method} cannot reach the stock server`, {
+        code: DSH_ERROR_CODES.bridgeError,
+      });
+    }
+  };
+  // A stock call is always mediated by the bridge: its numeric/text failures
+  // are mapped onto one OVSA `data.code` before they can reach the daemon.
+  const stockCall = async (method, params) => {
+    requireProxy(method);
+    try {
+      return await proxy(method, params);
+    } catch (error) {
+      throw mappedBridgeError(error);
+    }
   };
   const handlers = {
     // The sessions plugin owns the bind table; the bridge only carries the request.
@@ -325,18 +432,132 @@ export function createBridgeHandlers({
       await requireService(ctx, 'credentials').unset(ref);
       return { ok: true };
     },
+    // The five former stock methods are now bridge-owned: the bridge validates
+    // their OVSA input, proxies stock under the native name, and normalizes the
+    // result and error contract. Stock still executes the DSH behaviour.
+    async [DSH_METHODS.prompt](params) {
+      const sessionId = trimId(params);
+      assertKnownKeys(params, new Set(['sessionId', 'contentBlocks', 'timeZone']), DSH_METHODS.prompt);
+      if (!Array.isArray(params.contentBlocks) || params.contentBlocks.length === 0) {
+        throw invalid(`${DSH_METHODS.prompt} requires a non-empty contentBlocks array`);
+      }
+      const contentBlocks = params.contentBlocks.map((block) => {
+        if (!block || typeof block !== 'object' || Array.isArray(block) || block.type !== 'text' || typeof block.text !== 'string') {
+          throw invalid(`${DSH_METHODS.prompt} accepts text content blocks only`);
+        }
+        return { type: 'text', text: block.text };
+      });
+      if (params.timeZone !== undefined && typeof params.timeZone !== 'string') {
+        throw invalid(`${DSH_METHODS.prompt} timeZone must be a string`);
+      }
+      const result = await stockCall(DSH_METHODS.prompt, {
+        sessionId, contentBlocks,
+        ...(params.timeZone === undefined ? {} : { timeZone: params.timeZone }),
+      });
+      if (!result || typeof result !== 'object' || Array.isArray(result)
+        || typeof result.messageId !== 'string' || result.messageId.length === 0) {
+        throw new DshBridgeError(-32603, `${DSH_METHODS.prompt} returned no messageId`, {
+          code: DSH_ERROR_CODES.bridgeError,
+        });
+      }
+      return { messageId: result.messageId };
+    },
+    async [DSH_METHODS.resume](params) {
+      const sessionId = trimId(params);
+      assertKnownKeys(params, new Set(['sessionId', 'permissionMode']), DSH_METHODS.resume);
+      if (params.permissionMode !== undefined
+        && (typeof params.permissionMode !== 'string' || params.permissionMode.length === 0)) {
+        throw invalid(`${DSH_METHODS.resume} permissionMode must be a non-empty string`);
+      }
+      await stockCall(DSH_METHODS.resume, {
+        sessionId,
+        ...(params.permissionMode === undefined ? {} : { permissionMode: params.permissionMode }),
+      });
+      return { sessionId, resumed: true };
+    },
+    async [DSH_METHODS.workingDirectoryGet](params) {
+      const sessionId = trimId(params);
+      assertKnownKeys(params, new Set(['sessionId']), DSH_METHODS.workingDirectoryGet);
+      const result = await stockCall(DSH_METHODS.workingDirectoryGet, { sessionId });
+      return { sessionId, cwd: typeof result?.cwd === 'string' ? result.cwd : null };
+    },
+    async [DSH_METHODS.initialize](params) {
+      const allowed = new Set(['cwd', 'provider', 'model', 'reasoningEffort', 'maxTokens', 'approvalRequests', 'capabilities']);
+      assertKnownKeys(params, allowed, DSH_METHODS.initialize);
+      if (typeof params.cwd !== 'string' || params.cwd.trim().length === 0) {
+        throw invalid(`${DSH_METHODS.initialize} cwd must be a non-empty string`);
+      }
+      const provider = text(params.provider);
+      const model = text(params.model);
+      if (!provider || !model) throw invalid(`${DSH_METHODS.initialize} provider and model must be non-empty strings`);
+      if (params.reasoningEffort !== undefined
+        && (typeof params.reasoningEffort !== 'string' || params.reasoningEffort.length === 0)) {
+        throw invalid(`${DSH_METHODS.initialize} reasoningEffort must be a non-empty string`);
+      }
+      if (params.maxTokens !== undefined
+        && (!Number.isSafeInteger(params.maxTokens) || params.maxTokens <= 0)) {
+        throw invalid(`${DSH_METHODS.initialize} maxTokens must be a positive safe integer`);
+      }
+      if (params.approvalRequests !== undefined && typeof params.approvalRequests !== 'boolean') {
+        throw invalid(`${DSH_METHODS.initialize} approvalRequests must be a boolean`);
+      }
+      let capabilities;
+      if (params.capabilities !== undefined) {
+        if (!params.capabilities || typeof params.capabilities !== 'object' || Array.isArray(params.capabilities)) {
+          throw invalid(`${DSH_METHODS.initialize} capabilities must be an object`);
+        }
+        if (params.capabilities.userQuestions !== undefined && typeof params.capabilities.userQuestions !== 'boolean') {
+          throw invalid(`${DSH_METHODS.initialize} capabilities.userQuestions must be a boolean`);
+        }
+        capabilities = { ...params.capabilities };
+      }
+      // The bridge owns approval handling, so stock is always allowed to ask
+      // and never has to wait for a daemon-side answer. Caller-provided
+      // approvalRequests is accepted for compatibility but cannot disable it.
+      const result = await stockCall(DSH_METHODS.initialize, {
+        cwd: params.cwd,
+        provider,
+        model,
+        approvalRequests: true,
+        ...(params.reasoningEffort === undefined ? {} : { reasoningEffort: params.reasoningEffort }),
+        ...(params.maxTokens === undefined ? {} : { maxTokens: params.maxTokens }),
+        ...(capabilities === undefined ? {} : { capabilities }),
+      });
+      const info = result?.serverInfo;
+      if (!info || typeof info !== 'object' || Array.isArray(info)
+        || typeof info.name !== 'string' || typeof info.version !== 'string') {
+        throw new DshBridgeError(-32603, `${DSH_METHODS.initialize} returned no serverInfo`, {
+          code: DSH_ERROR_CODES.bridgeError,
+        });
+      }
+      return {
+        serverInfo: { name: info.name, version: info.version },
+        protocol: { ...DSH_PROTOCOL },
+        capabilities: bridgeCapabilities(events),
+      };
+    },
+    async [DSH_METHODS.shutdown](params) {
+      assertKnownKeys(params, new Set(), DSH_METHODS.shutdown);
+      await stockCall(DSH_METHODS.shutdown, {});
+      return { ok: true };
+    },
     // Stock still owns the wait; the bridge correlates its response under an
     // internal id and normalizes both sides of the call. It never creates a
     // session: an unknown id is SESSION_NOT_FOUND, exactly as stock says.
     async [DSH_METHODS.wait](params) {
       const sessionId = waitId(params);
-      if (typeof proxy !== 'function') {
-        throw new DshBridgeError(-32603, 'session/wait cannot reach the stock server');
-      }
-      try {
-        await proxy(DSH_METHODS.wait, { sessionId }); // stock answers `{}` on success
-      } catch (error) {
-        throw waitError(error);
+      const result = await stockCall(DSH_METHODS.wait, { sessionId });
+      // Stock answers `{}`; null/undefined and an explicit `{idle:true}` are
+      // the only equivalent success payloads. Any other success shape means
+      // the upstream contract drifted: fail loudly instead of reporting idle.
+      const empty = result === undefined || result === null
+        || (typeof result === 'object' && !Array.isArray(result) && Object.keys(result).length === 0)
+        || (typeof result === 'object' && !Array.isArray(result)
+          && Object.keys(result).length === 1 && result.idle === true);
+      if (!empty) {
+        throw new DshBridgeError(-32603, 'session/wait returned an unexpected success payload', {
+          code: DSH_ERROR_CODES.bridgeError,
+        });
       }
       return { idle: true };
     },
@@ -352,7 +573,7 @@ export function createBridgeHandlers({
       version: BRIDGE_VERSION,
       protocol: DSH_PROTOCOL,
       methods: Object.keys(handlers).filter(name => name !== DSH_METHODS.hello),
-      capabilities: { events: subscribed ? [...DSH_OVSA_EVENT_TYPES] : [], rawEvents: false },
+      capabilities: bridgeCapabilities(events),
     };
   };
   return handlers;
@@ -430,8 +651,94 @@ export class DshBridgeFramer {
 // JSON-RPC params are an object when present. Anything else is the caller's
 function requestParams(params) {
   if (params === undefined) return {};
-  if (!params || typeof params !== 'object' || Array.isArray(params)) throw Object.assign(new Error('params must be an object'), { code: -32602 });
+  if (!params || typeof params !== 'object' || Array.isArray(params)) {
+    throw new DshBridgeError(-32602, 'params must be an object', { code: DSH_ERROR_CODES.invalidParams });
+  }
   return params;
+}
+
+// The oversize framer only retains the first 512 bytes; recover a top-level
+// JSON-RPC id from them when possible so the caller gets a typed refusal
+// instead of a silently dropped request. The scan only accepts a key at the
+// object's top level (an `id` nested inside params is not a request id); an
+// absent/unparsable id means the peer cannot be answered: disconnect.
+function oversizedFrameId(prefix) {
+  const text = String(prefix ?? '');
+  let i = 0;
+  const ws = () => { while (i < text.length && /\s/.test(text[i])) i += 1; };
+  const skipString = () => {
+    if (text[i] !== '"') return false;
+    i += 1;
+    while (i < text.length) {
+      if (text[i] === '\\') { i += 2; continue; }
+      if (text[i] === '"') { i += 1; return true; }
+      i += 1;
+    }
+    return false;
+  };
+  const skipValue = () => {
+    ws();
+    if (i >= text.length) return false;
+    if (text[i] === '"') return skipString();
+    if (text[i] === '{' || text[i] === '[') {
+      let depth = 0;
+      while (i < text.length) {
+        if (text[i] === '"') {
+          if (!skipString()) return false;
+          continue;
+        }
+        if (text[i] === '{' || text[i] === '[') depth += 1;
+        else if (text[i] === '}' || text[i] === ']') {
+          depth -= 1;
+          i += 1;
+          if (depth === 0) return true;
+          continue;
+        }
+        i += 1;
+      }
+      return false;
+    }
+    while (i < text.length && !/[\s,}]/.test(text[i])) i += 1;
+    return i < text.length;
+  };
+  ws();
+  if (text[i] !== '{') return undefined;
+  i += 1;
+  for (;;) {
+    ws();
+    if (text[i] !== '"') return undefined;
+    const keyStart = i;
+    if (!skipString()) return undefined;
+    let key;
+    try { key = JSON.parse(text.slice(keyStart, i)); } catch { return undefined; }
+    ws();
+    if (text[i] !== ':') return undefined;
+    i += 1;
+    ws();
+    if (key === 'id') {
+      if (text[i] === '"') {
+        const valueStart = i;
+        if (!skipString()) return undefined;
+        try {
+          const value = JSON.parse(text.slice(valueStart, i));
+          return typeof value === 'string' ? value : undefined;
+        } catch { return undefined; }
+      }
+      if (text[i] === '-' || (text[i] >= '0' && text[i] <= '9')) {
+        const valueStart = i;
+        while (i < text.length && /[0-9eE+\-.]/.test(text[i])) i += 1;
+        const raw = text.slice(valueStart, i);
+        if (!/^-?(?:0|[1-9]\d*)$/.test(raw)) return undefined;
+        const value = Number(raw);
+        return Number.isSafeInteger(value) ? value : undefined;
+      }
+      return undefined;
+    }
+    if (!skipValue()) return undefined;
+    ws();
+    if (text[i] === ',') { i += 1; continue; }
+    return undefined;
+  }
 }
 
 // here, everything else is forwarded byte-for-byte. The bridge's method names
@@ -517,6 +824,69 @@ export function wireDshBridge({
   };
   const respond = (id, { result, error }) => writeFrame({ jsonrpc: '2.0', id,
     ...(error ? { error } : { result: result === undefined ? null : result }) });
+  // A graceful shutdown response must be flushed to the peer before stock is
+  // asked to dispose and exit. Native writables report flush completion via
+  // the write callback; plain test doubles may ignore the callback, so they
+  // get a short macrotask fallback instead of hanging the shutdown path.
+  function writeRawAsync(data) {
+    if (disconnected) return Promise.resolve(false);
+    if (output?.destroyed || output?.writableEnded) {
+      disconnect('output closed', null, true);
+      return Promise.resolve(false);
+    }
+    const bytes = Buffer.isBuffer(data) ? data.length : Buffer.byteLength(String(data), 'utf8');
+    if (outputQueuedBytes() + bytes > maxPendingOutputBytes) {
+      disconnect('backpressure overflow');
+      return Promise.resolve(false);
+    }
+    const nativeWritable = Boolean(output?._writableState);
+    return new Promise((resolve) => {
+      let settled = false;
+      let timer = null;
+      const finish = (ok) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        resolve(ok);
+      };
+      try {
+        const result = output.write(data, (error) => finish(error === undefined || error === null));
+        if (result === false && typeof output?.once === 'function') {
+          output.once('drain', () => finish(true));
+        }
+        if (!nativeWritable) {
+          timer = setTimeout(() => finish(true), 10);
+          timer.unref?.();
+        } else {
+          // A broken native writable normally reports through both the callback
+          // and the output error listener; never hang shutdown if neither fires.
+          timer = setTimeout(() => finish(false), 5_000);
+          timer.unref?.();
+        }
+      } catch (error) {
+        disconnect('write failed', error);
+        finish(false);
+      }
+    });
+  }
+  const writeFrameAsync = async (frame) => {
+    let text = null;
+    try { text = `${JSON.stringify(frame)}\n`; } catch {}
+    if (text === null) {
+      try {
+        text = `${JSON.stringify({ jsonrpc: '2.0', id: frame.id, error: { code: -32603, message: 'the response could not be serialized' } })}\n`;
+      } catch {}
+    }
+    if (text === null) {
+      console.error(`[${BRIDGE_ID}] response could not be serialized`);
+      return false;
+    }
+    const ok = await writeRawAsync(text);
+    if (!ok && !disconnected) console.error(`[${BRIDGE_ID}] response write failed`);
+    return ok;
+  };
+  const respondAndFlush = (id, { result, error }) => writeFrameAsync({ jsonrpc: '2.0', id,
+    ...(error ? { error } : { result: result === undefined ? null : result }) });
   const writeOutput = (chunk) => {
     if (!writeRaw(chunk).ok && !disconnected) console.error(`[${BRIDGE_ID}] output write failed`);
   };
@@ -546,14 +916,36 @@ export function wireDshBridge({
   if (typeof eventsHub._connect === 'function') eventsHub._connect(publishNotification);
 
   // Stock no longer writes the real stdout: this tap correlates the responses
-  // to bridge-proxied internal ids and forwards every other frame byte-for-byte
-  // (notifications, responses to still-forwarded native methods, server calls).
-  // Once a client subscribes, stock notifications are replaced by OVSA
-  // `ovsa/session/event|status|gap` and filtered here; server requests such as
-  // `approval/request` (with an id) still pass through unchanged.
+  // to bridge-proxied internal ids, answers stock's server->client requests
+  // itself, and forwards everything else byte-for-byte. Once a client
+  // subscribes, stock notifications are replaced by OVSA
+  // `ovsa/session/event|status|gap` and filtered here. Server requests never
+  // reach the daemon: approval is declined locally and every other unattended
+  // request is refused with -32601.
+  const respondToStock = (id, payload) => {
+    if (forwarded.writableEnded || forwarded.destroyed) return;
+    try {
+      forward(Buffer.from(JSON.stringify({ jsonrpc: '2.0', id, ...payload }), 'utf8'));
+    } catch (error) {
+      console.error(`[${BRIDGE_ID}] server request response failed`, error);
+    }
+  };
   const deliverStockLine = (line) => {
     let frame = null;
     try { frame = JSON.parse(line.toString('utf8')); } catch {}
+    if (frame && typeof frame === 'object' && !Array.isArray(frame)
+      && typeof frame.method === 'string'
+      && (typeof frame.id === 'string' || typeof frame.id === 'number')) {
+      if (frame.method === DSH_NOTIFICATIONS.approvalRequest) {
+        // Log only the method; tool parameters and call ids stay out of stderr.
+        console.error(`[${BRIDGE_ID}] declined approval/request`);
+        respondToStock(frame.id, { result: { outcome: 'rejected' } });
+      } else {
+        console.error(`[${BRIDGE_ID}] refused server request ${frame.method}`);
+        respondToStock(frame.id, { error: { code: -32601, message: 'Unsupported unattended request' } });
+      }
+      return;
+    }
     if (frame && typeof frame === 'object' && !Array.isArray(frame)
       && typeof frame.method !== 'string'
       && (typeof frame.id === 'string' || typeof frame.id === 'number')
@@ -657,6 +1049,37 @@ export function wireDshBridge({
         // Unknown methods are refused here: stock never sees them.
         return respond(frame.id, { error: { code: -32601, message: `method not found: ${frame.method}` } });
       }
+      if (frame.method === DSH_METHODS.shutdown) {
+        // A graceful shutdown response must reach the peer before stock is
+        // asked to dispose and exit. Validate first, then flush `{ok:true}`,
+        // and only then proxy the native shutdown request.
+        const task = (async () => {
+          let params;
+          try {
+            params = requestParams(frame.params);
+          } catch (error) {
+            respond(frame.id, { error: bridgeErrorFrame(error, frame.method) });
+            return;
+          }
+          if (Object.keys(params).length > 0) {
+            respond(frame.id, {
+              error: bridgeErrorFrame(invalid(`${DSH_METHODS.shutdown} takes no params`), frame.method),
+            });
+            return;
+          }
+          const flushed = await respondAndFlush(frame.id, { result: { ok: true } });
+          if (!flushed || disconnected) return;
+          try {
+            await handlers[DSH_METHODS.shutdown](params);
+          } catch (error) {
+            console.error(`[${BRIDGE_ID}] shutdown failed`, error);
+          }
+        })().catch(error => {
+          console.error(`[${BRIDGE_ID}] response failed`, error);
+        }).finally(() => pending.delete(task));
+        pending.add(task);
+        return;
+      }
       const task = (async () => {
         try {
           respond(frame.id, { result: await handlers[frame.method](requestParams(frame.params)) });
@@ -669,7 +1092,25 @@ export function wireDshBridge({
       pending.add(task);
     },
     onOversized(prefix) {
-      console.error(`[${BRIDGE_ID}] dropped a request frame over ${MAX_FRAME_BYTES} bytes: ${prefix}`);
+      if (disconnected) return;
+      const id = oversizedFrameId(prefix);
+      if (id !== undefined) {
+        // Refuse the identifiable request instead of dropping it silently;
+        // the payload itself (which may contain secrets) is never logged.
+        console.error(`[${BRIDGE_ID}] refused request frame over ${MAX_FRAME_BYTES} bytes`);
+        respond(id, {
+          error: {
+            code: -32600,
+            message: `request frame exceeds ${MAX_FRAME_BYTES} bytes`,
+            data: { code: DSH_ERROR_CODES.frameTooLarge },
+          },
+        });
+        return;
+      }
+      // Without a recoverable id there is no one to answer: drop the
+      // connection so the peer observes a loss instead of a silent gap.
+      console.error(`[${BRIDGE_ID}] input frame over ${MAX_FRAME_BYTES} bytes without a recoverable id; disconnecting`);
+      disconnect('oversized request');
     },
   });
 

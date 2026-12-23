@@ -9,6 +9,7 @@
 // fake-dsh round trip where a gap/jump reaches the worker as an `eventsLost`
 // failure. No real DSH process is started here.
 
+import { expectedBridgeCapabilities } from './dsh-capabilities-fixture.mjs';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
@@ -368,7 +369,7 @@ function hello(over = {}) {
   return {
     bridge: DSH_BRIDGE_ID, version: DSH_BRIDGE_VERSION, protocol: DSH_PROTOCOL,
     methods: [...DSH_BRIDGE_DAEMON_METHODS],
-    capabilities: { events: [...DSH_OVSA_EVENT_TYPES], rawEvents: false },
+    capabilities: expectedBridgeCapabilities(DSH_OVSA_EVENT_TYPES),
     ...over,
   };
 }
@@ -421,7 +422,7 @@ test('client: a subscribed hello must advertise all five OVSA events, fail-fast 
     initialize: false,
     helloMethods: DSH_BRIDGE_CLI_METHODS,
     spawnChild: () => scriptedChild(hello({
-      methods: [...DSH_BRIDGE_CLI_METHODS], capabilities: { events: [], rawEvents: false },
+      methods: [...DSH_BRIDGE_CLI_METHODS], capabilities: expectedBridgeCapabilities([]),
     })),
     timeouts: { startTimeoutMs: 1_000, controlTimeoutMs: 500 },
   });

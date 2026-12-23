@@ -20,6 +20,7 @@
 // regression fails them. A `BOUNDARY` test pins a gap whose impact is argued to
 // be nil with today's wiring. Nothing here spawns a real `dsh`.
 
+import { expectedBridgeCapabilities } from './dsh-capabilities-fixture.mjs';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
@@ -114,10 +115,9 @@ function fakeChild({ behavior = {} } = {}) {
           bridge: DSH_BRIDGE_ID, version: DSH_BRIDGE_VERSION,
           protocol: DSH_PROTOCOL,
           methods: [...DSH_BRIDGE_DAEMON_METHODS],
-          capabilities: {
-            events: frame.params?.capabilities?.events === true ? [...DSH_OVSA_EVENT_TYPES] : [],
-            rawEvents: false,
-          },
+          capabilities: expectedBridgeCapabilities(
+            frame.params?.capabilities?.events === true ? DSH_OVSA_EVENT_TYPES : [],
+          ),
           ...(behavior.helloExtra ?? {}),
         });
       }

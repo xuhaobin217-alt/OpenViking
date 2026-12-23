@@ -391,13 +391,14 @@ test('a settings change is applied to the live session, never by relaunching it'
   assert.equal(f.calls('superagent/session/model/select').length, 2);
 });
 
-test('a server request that reaches the session is declined, not answered by a person', async t => {
+test('a server request that reaches a lease is refused generically, without approval semantics', async t => {
   const f = await fixture(t);
+  // Server->client requests are owned by the bridge; a leaked one must not
+  // make the driver interpret approval or report an approval telemetry event.
   f.lease().notify({ id: 'ask', method: 'approval/request', params: { sessionId: f.lease().sessionId } });
+  f.lease().notify({ id: 'ask-2', method: 'user-question/ask', params: { sessionId: f.lease().sessionId } });
   await flush();
-  // The lease transport routes only session methods; the client answers server
-  // requests. A frame that arrives here is still refused and reported.
-  assert.deepEqual(f.seen.find(([name]) => name === 'interactionDeclined'), ['interactionDeclined', 'approval/request']);
+  assert.equal(f.seen.some(([name]) => name === 'interactionDeclined'), false);
 });
 
 test('cancel clears the SDK inbox and waits for whole-agent idle', async t => {

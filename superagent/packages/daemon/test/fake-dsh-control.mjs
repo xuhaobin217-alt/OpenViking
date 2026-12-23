@@ -61,7 +61,8 @@ const competitorMarker = path.join(stateDir, 'competitor-ran');
 const mode = process.env.FAKE_DSH_MODE || 'normal';
 
 const METHODS = [
-  'session/steer', 'session/cancel', 'session/wait',
+  'session/steer', 'session/cancel', 'session/prompt', 'session/wait',
+  'session/resume', 'session/working-directory/get', 'initialize', 'shutdown',
   'superagent/llm/models', 'superagent/llm/model/info', 'superagent/session/model/select',
   'ovsa/session/bind', 'ovsa/session/abandon', 'ovsa/session/authority', 'ovsa/session/release',
   'superagent/settings/describe', 'superagent/settings/mutate',

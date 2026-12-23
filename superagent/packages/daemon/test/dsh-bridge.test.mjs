@@ -57,7 +57,7 @@ async function waitUntil(predicate, label = 'condition') {
 
 // Wires the real bridge over a PassThrough stdin/stdout pair, with a stock
 // server stub that only records what the bridge forwards to it.
-function harness(t, { agents = new Map(), services = {} } = {}) {
+function harness(t, { agents = new Map(), services = {}, ...options } = {}) {
   const input = new PassThrough();
   const output = new PassThrough();
   const forwarded = [];
@@ -73,7 +73,7 @@ function harness(t, { agents = new Map(), services = {} } = {}) {
       return config;
     },
   };
-  wireDshBridge({ ctx, stock, createUserMessage, config: { maxTokensAsSuccess: true }, input, output });
+  wireDshBridge({ ctx, stock, createUserMessage, config: { maxTokensAsSuccess: true }, input, output, ...options });
   t.after(() => { input.destroy(); output.destroy(); });
   return {
     input, output, ctx, stock,
@@ -128,17 +128,26 @@ test('cancel reports whether work was live from the agent status property', () =
 
 test('bridge rejects unloaded sessions and unsupported prompt blocks', () => {
   const { handlers, agent } = fixture();
+  // Unloaded sessions are SESSION_NOT_FOUND (no longer a bare -32602); every
+  // validation failure carries INVALID_PARAMS.
+  assert.throws(
+    () => handlers['session/steer']({ sessionId: 'missing', contentBlocks: [{ type: 'text', text: 'x' }] }),
+    error => error.code === -32603 && error.data?.code === 'SESSION_NOT_FOUND',
+  );
+  assert.throws(
+    () => handlers['session/cancel']({ sessionId: 'missing' }),
+    error => error.code === -32603 && error.data?.code === 'SESSION_NOT_FOUND',
+  );
   for (const params of [
-    { sessionId: 'missing', contentBlocks: [{ type: 'text', text: 'x' }] },
     { sessionId: 'session', contentBlocks: [] },
     { sessionId: 'session' },
     { sessionId: 'session', contentBlocks: [{ type: 'image', data: 'x' }] },
     { sessionId: 'session', contentBlocks: [{ type: 'text' }] },
+    { sessionId: 'session', keepInbox: 'no' },
   ]) {
-    assert.throws(() => handlers['session/steer'](params), error => error.code === -32602);
+    assert.throws(() => handlers[params.keepInbox ? 'session/cancel' : 'session/steer'](params),
+      error => error.code === -32602 && error.data?.code === 'INVALID_PARAMS');
   }
-  assert.throws(() => handlers['session/cancel']({ sessionId: 'missing' }), error => error.code === -32602);
-  assert.throws(() => handlers['session/cancel']({ sessionId: 'session', keepInbox: 'no' }), error => error.code === -32602);
   assert.equal(agent.steered.length, 0);
 });
 
@@ -148,12 +157,15 @@ test('bridge wraps native agent errors as internal JSON-RPC failures', () => {
   assert.throws(() => handlers['session/steer']({ sessionId: 'session', contentBlocks: [{ type: 'text', text: 'x' }] }), error => error.message === 'agent failed' && !error.code);
 });
 
-test('bridge forwards stock frames byte-for-byte and propagates EOF', async t => {
+test('bridge forwards malformed frames byte-for-byte and propagates EOF', async t => {
   const h = harness(t);
-  h.input.write('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n');
+  // Every daemon-visible method is now bridge-owned; only non-JSON/malformed
+  // frames (e.g. a stock response frame addressed to a server request) keep
+  // the old byte-for-byte forwarding path.
   h.input.write('not-json\n');
+  h.input.write('{"jsonrpc":"2.0","id":1,"result":{"legacy":true}}\n');
   h.input.end();
-  await waitUntil(() => h.forwardedText() === '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\nnot-json\n', 'forwarded input');
+  await waitUntil(() => h.forwardedText() === 'not-json\n{"jsonrpc":"2.0","id":1,"result":{"legacy":true}}\n', 'forwarded input');
   await waitUntil(() => h.applied()?.input.writableEnded === true, 'forwarded EOF');
   assert.equal(h.applied().maxTokensAsSuccess, true);
   // v5: stock writes to the bridge's internal output tap, never the daemon's
@@ -176,7 +188,8 @@ test('bridge handles its own requests without forwarding them', async t => {
   const frames = h.frames();
   assert.equal(frames.find(frame => frame.id === 'a').result.version, DSH_BRIDGE_VERSION);
   assert.equal(frames.find(frame => frame.id === 'b').result.messageId, agent.steered[0].id);
-  assert.equal(frames.find(frame => frame.id === 'c').error.code, -32602);
+  assert.equal(frames.find(frame => frame.id === 'c').error.code, -32603);
+  assert.deepEqual(frames.find(frame => frame.id === 'c').error.data, { code: 'SESSION_NOT_FOUND' });
   assert.deepEqual(frames.find(frame => frame.id === 'd').result, { cancelled: true });
   assert.equal(h.forwardedText(), '{"method":"superagent/hello"}\n');
 });
@@ -257,14 +270,16 @@ test('a steer text with U+2028 and U+2029 stays one frame and reaches the agent'
   assert.equal(h.forwardedBytes().length, 0, 'the frame is the bridge\'s own');
 });
 
-test('U+2028 and U+2029 in a forwarded frame keep their bytes and stay one frame', async t => {
+test('U+2028 and U+2029 in a forwarded malformed frame keep their bytes and stay one frame', async t => {
   const h = harness(t);
-  const frame = JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'session/prompt', params: { contentBlocks: [{ type: 'text', text: 'a\u2028b\u2029c' }] } });
+  // U+2028/U+2029 are JSON content, not LF frame separators: the framer keeps
+  // them inside one line and forwards the malformed frame unchanged.
+  const frame = '{"broken":\u2028"content"\u2029}';
   h.input.write(`${frame}\n`);
   h.input.end();
   await waitUntil(() => h.forwardedBytes().length > 0, 'forwarded frame');
   assert.equal(h.forwardedText(), `${frame}\n`);
-  assert.equal(h.outputText(), '', 'nothing on stdout for a forwarded request');
+  assert.equal(h.outputText(), '', 'nothing on stdout for a forwarded malformed frame');
 });
 
 test('a chunk boundary inside a multi-byte character does not corrupt the frame', async t => {
@@ -292,19 +307,39 @@ test('CRLF frames parse and their carriage return is not content', async t => {
   assert.equal(h.forwardedBytes().length, 0);
 });
 
-test('a whole frame in one oversized line is dropped, warned and survived', async t => {
+test('an oversized request with an id is refused with FRAME_TOO_LARGE, not silently dropped', async t => {
   const warnings = captureConsoleError(t);
   const { agents, agent } = fixture();
   const h = harness(t, { agents });
-  const oversized = `{"jsonrpc":"2.0","id":"big","method":"session/steer","params":${JSON.stringify({ sessionId: 'session', contentBlocks: [{ type: 'text', text: 'x'.repeat(MAX_FRAME_BYTES) }] })}}\n`;
+  const oversized = `${JSON.stringify({ jsonrpc: '2.0', id: 'big', method: 'session/steer', params: { sessionId: 'session', contentBlocks: [{ type: 'text', text: 'x'.repeat(MAX_FRAME_BYTES) }] } })}\n`;
   h.input.write(oversized);
   h.input.write(request('superagent/hello', {}, 'after'));
   h.input.end();
-  await waitUntil(() => h.frames().length === 1, 'the next frame is answered');
-  assert.equal(h.frames()[0].id, 'after', 'the oversized frame produced no response');
+  await waitUntil(() => h.frames().some(frame => frame.id === 'big') && h.frames().some(frame => frame.id === 'after'), 'oversized refusal and next response');
+  const refusal = h.frames().find(frame => frame.id === 'big');
+  assert.deepEqual(refusal.error, {
+    code: -32600,
+    message: `request frame exceeds ${MAX_FRAME_BYTES} bytes`,
+    data: { code: 'FRAME_TOO_LARGE' },
+  });
   assert.equal(agent.steered.length, 0);
   assert.equal(h.forwardedBytes().length, 0, 'the oversized line is not forwarded either');
   assert.ok(warnings.some(line => line.includes(`over ${MAX_FRAME_BYTES} bytes`)), warnings.join('\n'));
+  assert.equal(warnings.join('\n').includes('xxxx'), false, 'oversized payload content is never logged');
+});
+
+test('an oversized frame without a recoverable id disconnects and exits 1', async t => {
+  const warnings = captureConsoleError(t);
+  const exits = [];
+  const h = harness(t, { exit: code => exits.push(code) });
+  // A nested `id` inside params is not a JSON-RPC request id: only a top-level
+  // id may receive a typed refusal; otherwise the bridge must disconnect.
+  h.input.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'session/steer', params: { sessionId: 'session', id: 'nested-id', contentBlocks: [{ type: 'text', text: 'x'.repeat(MAX_FRAME_BYTES) }] } })}\n`);
+  await waitUntil(() => exits.length === 1, 'oversized disconnect exit');
+  assert.deepEqual(exits, [1]);
+  assert.equal(h.frames().length, 0, 'a nested id is not answered as a request');
+  assert.equal(h.output.destroyed, true);
+  assert.ok(warnings.some(line => line.includes('without a recoverable id; disconnecting')), warnings.join('\n'));
 });
 
 test('a malformed frame is forwarded unchanged', async t => {
@@ -349,6 +384,7 @@ test('malformed params are -32602 and never reach a handler', async t => {
     const frame = frames.find(candidate => candidate.id === id);
     assert.equal(frame.error?.code, -32602, `${id}: ${JSON.stringify(frame)}`);
     assert.equal(frame.error?.message, 'params must be an object');
+    assert.deepEqual(frame.error?.data, { code: 'INVALID_PARAMS' }, id);
     assert.equal(frame.result, undefined);
   }
   assert.equal(agent.cancels.length, 0);
@@ -363,33 +399,47 @@ test('bridge validation errors are -32602 and handler failures are -32603', asyn
     ['steer-empty', 'session/steer', { sessionId: 'session', contentBlocks: [] }],
     ['steer-non-text', 'session/steer', { sessionId: 'session', contentBlocks: [{ type: 'image', data: 'x' }] }],
     ['steer-text-not-string', 'session/steer', { sessionId: 'session', contentBlocks: [{ type: 'text', text: 5 }] }],
-    ['steer-unknown-session', 'session/steer', { sessionId: 'absent', contentBlocks: [{ type: 'text', text: 'x' }] }],
     ['cancel-keep-inbox', 'session/cancel', { sessionId: 'session', keepInbox: 'no' }],
+  ];
+  const unloaded = [
+    ['steer-unknown-session', 'session/steer', { sessionId: 'absent', contentBlocks: [{ type: 'text', text: 'x' }] }],
     ['cancel-unknown-session', 'session/cancel', { sessionId: 'absent' }],
   ];
-  for (const [id, method, params] of cases) h.input.write(request(method, params, id));
-  await waitUntil(() => h.frames().length === cases.length, 'one response per request');
+  for (const [id, method, params] of [...cases, ...unloaded]) h.input.write(request(method, params, id));
+  await waitUntil(() => h.frames().length === cases.length + unloaded.length, 'one response per request');
   const frames = h.frames();
-  for (const [id] of cases) assert.equal(frames.find(frame => frame.id === id).error?.code, -32602, id);
+  for (const [id] of cases) {
+    const error = frames.find(frame => frame.id === id).error;
+    assert.equal(error?.code, -32602, id);
+    assert.deepEqual(error?.data, { code: 'INVALID_PARAMS' }, id);
+  }
+  for (const [id] of unloaded) {
+    const error = frames.find(frame => frame.id === id).error;
+    assert.equal(error?.code, -32603, id);
+    assert.deepEqual(error?.data, { code: 'SESSION_NOT_FOUND' }, id);
+  }
   assert.equal(agent.steered.length, 0);
 
   agent.steer = () => { throw new Error('agent failed'); };
   h.input.write(request('session/steer', { sessionId: 'session', contentBlocks: [{ type: 'text', text: 'x' }] }, 'boom'));
   await waitUntil(() => h.frames().some(frame => frame.id === 'boom'), 'handler failure response');
   const failure = h.frames().find(frame => frame.id === 'boom');
-  assert.deepEqual(failure.error, { code: -32603, message: 'agent failed' });
+  assert.deepEqual(failure.error, { code: -32603, message: 'agent failed', data: { code: 'BRIDGE_ERROR' } });
   // Everything written to stdout still parses as a JSON-RPC frame.
   for (const line of h.outputText().trim().split('\n')) assert.ok(JSON.parse(line), line);
 });
 
-test('a request the bridge does not handle is forwarded untouched', async t => {
+test('a request the bridge does not handle is refused; only malformed frames are forwarded', async t => {
   const { agents } = fixture();
   const h = harness(t, { agents });
-  const frame = request('session/prompt', { sessionId: 'session', contentBlocks: [{ type: 'text', text: 'go' }] }, 'fwd');
-  h.input.write(frame);
+  h.input.write(request('session/query', { sessionId: 'session' }, 'unknown'));
+  await waitUntil(() => h.frames().some(frame => frame.id === 'unknown'), 'unknown method response');
+  assert.deepEqual(h.frames()[0].error, { code: -32601, message: 'method not found: session/query' });
+  assert.equal(h.forwardedBytes().length, 0, 'unknown requests never reach stock');
+  h.input.write('not-json\n');
   h.input.end();
-  await waitUntil(() => h.forwardedText() === frame, 'forwarded prompt');
-  assert.equal(h.outputText(), '');
+  await waitUntil(() => h.forwardedText() === 'not-json\n', 'malformed frame forwarded');
+  assert.equal(h.outputText().trim().split('\n').filter(Boolean).length, 1);
 });
 
 test('the framer drops only the line over the limit and keeps the stream', () => {
@@ -755,8 +805,11 @@ test('bridge keeps DSH string error codes in data.code and translates settings f
   });
   assert.deepEqual(errors.get('invalid-params'), {
     code: -32602, message: 'provider and model must be non-empty strings',
+    data: { code: 'INVALID_PARAMS' },
   });
-  assert.deepEqual(errors.get('scoped'), { code: -32603, message: overridden });
+  assert.deepEqual(errors.get('scoped'), {
+    code: -32603, message: overridden, data: { code: 'BRIDGE_ERROR' },
+  });
 });
 
 test('the fake dsh answers settings failures with the same wire taxonomy as the bridge', async () => {

@@ -6,6 +6,7 @@
 //
 // This drives the bridge + sessions plugin directly over stdio with a raw
 // framer; the daemon-side continuity reducer is task-43's suite.
+import { expectedBridgeCapabilities } from './dsh-capabilities-fixture.mjs';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { after, before, describe, test } from 'node:test';
@@ -92,7 +93,7 @@ describe('live rc.3 OVSA wire', { skip: liveSkip, timeout: 300_000 }, () => {
     assert.equal(hello.bridge, DSH_BRIDGE_ID);
     assert.equal(hello.version, DSH_BRIDGE_VERSION);
     assert.deepEqual(hello.protocol, DSH_PROTOCOL);
-    assert.deepEqual(hello.capabilities, { events: [...DSH_OVSA_EVENT_TYPES], rawEvents: false });
+    assert.deepEqual(hello.capabilities, expectedBridgeCapabilities(DSH_OVSA_EVENT_TYPES));
     await dsh.rpc('initialize', {
       cwd: root.workspace, provider: 'deepseek-official', model: 'deepseek-flash', approvalRequests: false,
     });
@@ -166,7 +167,7 @@ describe('live rc.3 OVSA wire', { skip: liveSkip, timeout: 300_000 }, () => {
   test('the tool turn delivers tool/call and tool/result OVSA payloads with the MCP name intact', async () => {
     // A second hello with the flag is idempotent on the same connection.
     const hello = await dsh.rpc('superagent/hello', { capabilities: { events: true } });
-    assert.deepEqual(hello.capabilities, { events: [...DSH_OVSA_EVENT_TYPES], rawEvents: false });
+    assert.deepEqual(hello.capabilities, expectedBridgeCapabilities(DSH_OVSA_EVENT_TYPES));
     await retryDshNotReady(
       () => dsh.rpc('ovsa/session/bind', { sessionId: toolSession, spec }),
       { ceilingMs: 30_000 },

@@ -1,10 +1,10 @@
 // Copyright (c) 2026 Beijing Volcano Engine Technology Co., Ltd.
 // SPDX-License-Identifier: AGPL-3.0
-// The v5 bridge slice: session/wait is absorbed by the bridge (proxied to the
-// stock server under an internal id, normalized and correlated on the way
-// back), unknown methods are refused with -32601, and every other native method
-// still reaches stock only through the explicit whitelist.
+// The v5 bridge surface: every daemon-visible method is bridge-owned. The six
+// formerly stock-owned methods are proxied internally and normalized; unknown
+// methods are refused with -32601 and no native method is forwarded verbatim.
 
+import { expectedBridgeCapabilities } from './dsh-capabilities-fixture.mjs';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
@@ -89,10 +89,10 @@ test('bridge v5 advertises the protocol, capabilities and session/wait, and gate
   assert.equal(hello.version, DSH_BRIDGE_VERSION);
   assert.deepEqual(hello.protocol, { name: 'ovsa-session', version: 1 });
   assert.deepEqual(hello.protocol, DSH_PROTOCOL);
-  assert.deepEqual(hello.capabilities, { events: [], rawEvents: false }, 'S1 fills events; the probe stays default-off');
+  assert.deepEqual(hello.capabilities, expectedBridgeCapabilities([]), 'no hub means no subscription; the manifest is complete');
   assert.ok(hello.methods.includes(DSH_METHODS.wait));
   const advertised = Object.keys(handlers).filter(method => method !== DSH_METHODS.hello).sort();
-  assert.equal(hello.methods.length, 14);
+  assert.equal(hello.methods.length, 19);
   assert.deepEqual([...hello.methods].sort(), advertised);
   assert.deepEqual([...hello.methods].sort(), [...DSH_BRIDGE_CLI_METHODS].sort());
   for (const method of hello.methods) assert.equal(DSH_METHOD_OWNER[method], 'bridge', method);
@@ -109,20 +109,22 @@ test('bridge v5 advertises the protocol, capabilities and session/wait, and gate
   assert.equal(bridgeHelloSupports(null, DSH_BRIDGE_DAEMON_METHODS), false);
 });
 
-test('session/wait is bridge-owned while exactly the five native methods stay forwarded', () => {
+test('all 20 methods are bridge-owned and none are forwarded verbatim', () => {
   assert.equal(DSH_METHOD_OWNER[DSH_METHODS.wait], 'bridge');
   const stockOwned = Object.entries(DSH_METHOD_OWNER).filter(([, owner]) => owner === 'stock').map(([method]) => method);
-  assert.deepEqual(stockOwned.sort(), [...FORWARDED_NATIVE_METHODS].sort());
-  assert.deepEqual([...FORWARDED_NATIVE_METHODS].sort(), [
-    DSH_METHODS.prompt, DSH_METHODS.resume, DSH_METHODS.workingDirectoryGet,
-    DSH_METHODS.initialize, DSH_METHODS.shutdown,
-  ].sort());
-  assert.equal(FORWARDED_NATIVE_METHODS.includes(DSH_METHODS.wait), false);
-  assert.equal(DSH_STOCK_METHODS, FORWARDED_NATIVE_METHODS, 'the deprecated alias names the forwarded whitelist');
+  assert.deepEqual(stockOwned, []);
+  assert.deepEqual([...FORWARDED_NATIVE_METHODS], []);
+  assert.equal(DSH_STOCK_METHODS, FORWARDED_NATIVE_METHODS, 'the deprecated alias is the retired empty list');
   assert.equal(DSH_UPSTREAM_METHODS, FORWARDED_NATIVE_METHODS);
-  // The daemon and CLI required sets must include the now bridge-owned wait.
-  assert.ok(DSH_BRIDGE_DAEMON_METHODS.includes(DSH_METHODS.wait));
-  assert.ok(DSH_BRIDGE_CLI_METHODS.includes(DSH_METHODS.wait));
+  for (const method of [DSH_METHODS.prompt, DSH_METHODS.resume, DSH_METHODS.workingDirectoryGet,
+    DSH_METHODS.initialize, DSH_METHODS.shutdown, DSH_METHODS.wait]) {
+    assert.equal(DSH_METHOD_OWNER[method], 'bridge', method);
+  }
+  const advertised = Object.values(DSH_METHODS).filter(method => method !== DSH_METHODS.hello).sort();
+  assert.deepEqual([...DSH_BRIDGE_DAEMON_METHODS].sort(), advertised);
+  assert.deepEqual([...DSH_BRIDGE_CLI_METHODS].sort(), advertised);
+  assert.equal(DSH_BRIDGE_DAEMON_METHODS.length, 19);
+  assert.equal(DSH_BRIDGE_CLI_METHODS.length, 19);
   // The owner table is a partition of DSH_METHODS.
   assert.deepEqual(Object.keys(DSH_METHOD_OWNER).sort(), Object.values(DSH_METHODS).sort());
 });
@@ -135,7 +137,7 @@ test('wire hello answers protocol and capabilities and admits the five event typ
   assert.equal(hello.id, 'hello-1');
   assert.equal(hello.result.version, 5);
   assert.deepEqual(hello.result.protocol, DSH_PROTOCOL);
-  assert.deepEqual(hello.result.capabilities, { events: [...DSH_OVSA_EVENT_TYPES], rawEvents: false });
+  assert.deepEqual(hello.result.capabilities, expectedBridgeCapabilities(DSH_OVSA_EVENT_TYPES));
   assert.ok(hello.result.methods.includes(DSH_METHODS.wait));
   assert.equal(h.forwardedLines().length, 0, 'hello is never forwarded');
 });
@@ -179,7 +181,19 @@ test('stock wait errors are normalized only for the two known cases; others keep
     },
     {
       id: 'failed', sessionId: 'session-c', error: { code: -32603, message: 'agent failed' },
-      expected: { code: -32603, message: 'agent failed' },
+      expected: { code: -32603, message: 'agent failed', data: { code: 'BRIDGE_ERROR' } },
+    },
+    {
+      id: 'stock-not-found', sessionId: 'session-e', error: { code: -32603, message: 'session "session-e" not found' },
+      expected: { code: -32603, message: 'session "session-e" not found', data: { code: 'SESSION_NOT_FOUND' } },
+    },
+    {
+      id: 'stock-exists', sessionId: 'session-f',
+      error: { code: -32603, message: 'SDK session is already open or opening: session-f' },
+      expected: {
+        code: -32603, message: 'SDK session is already open or opening: session-f',
+        data: { code: 'SESSION_EXISTS' },
+      },
     },
     {
       id: 'custom', sessionId: 'session-d',
@@ -188,13 +202,13 @@ test('stock wait errors are normalized only for the two known cases; others keep
     },
   ];
   for (const entry of cases) h.input.write(request(DSH_METHODS.wait, { sessionId: entry.sessionId }, entry.id));
-  await until(() => h.forwardedRequests(DSH_METHODS.wait).length === cases.length, 'four stock wait requests');
+  await until(() => h.forwardedRequests(DSH_METHODS.wait).length === cases.length, 'stock wait requests');
   for (const entry of cases) {
     const proxied = h.forwardedRequests(DSH_METHODS.wait).find(frame => frame.params.sessionId === entry.sessionId);
     assert.ok(proxied, entry.id);
     h.fail(proxied.id, entry.error);
   }
-  await until(() => h.frames().length === cases.length, 'four error responses');
+  await until(() => h.frames().length === cases.length, 'error responses');
   for (const entry of cases) {
     const answer = h.frames().find(frame => frame.id === entry.id);
     assert.deepEqual(answer, { jsonrpc: '2.0', id: entry.id, error: entry.expected }, entry.id);
@@ -258,7 +272,7 @@ test('a pending wait is released with a clear error when the stock output closes
   assert.deepEqual(answer.error?.data, { code: DSH_ERROR_CODES.connectionLost });
 });
 
-test('unknown requests get -32601 and are never forwarded; the whitelist still passes through', async (t) => {
+test('unknown requests get -32601; unknown notifications are dropped; malformed frames keep the old path', async (t) => {
   const h = harness(t);
   h.input.write(request('session/query', { sessionId: 'session-a' }, 'unknown-1'));
   h.input.write(frameText({ jsonrpc: '2.0', method: 'session/query', params: { sessionId: 'session-a' } }));
@@ -269,34 +283,155 @@ test('unknown requests get -32601 and are never forwarded; the whitelist still p
   await new Promise(resolve => setTimeout(resolve, 20));
   assert.equal(h.forwardedLines().length, 0, 'neither the unknown request nor its notification is forwarded');
 
-  const forwarded = [
-    ['init', DSH_METHODS.initialize, { cwd: '/tmp' }],
-    ['prompt', DSH_METHODS.prompt, { sessionId: 'session-a' }],
-    ['resume', DSH_METHODS.resume, { sessionId: 'session-a' }],
-    ['cwd', DSH_METHODS.workingDirectoryGet, { sessionId: 'session-a' }],
-    ['shutdown', DSH_METHODS.shutdown, {}],
-  ];
-  for (const [id, method, params] of forwarded) h.input.write(request(method, params, id));
-  await until(() => h.forwardedLines().length === forwarded.length, 'whitelisted requests forwarded');
-  for (const [id, method, params] of forwarded) {
-    const line = JSON.stringify({ jsonrpc: '2.0', id, method, params });
-    assert.ok(h.forwardedLines().includes(line), `${method} is forwarded byte-for-byte`);
-  }
-  assert.equal(h.frames().length, 1, 'whitelisted requests are not answered by the bridge');
-
   // Responses to stock server->client requests and non-JSON frames keep the old
-  // forwarding path; stock answers/notifications pass through the output tap.
+  // forwarding path. (Bridge-owned server requests are intercepted before this.)
   h.input.write(frameText({ jsonrpc: '2.0', id: 'approval-1', result: { approved: true } }));
   h.input.write('not-json\n');
-  await until(() => h.forwardedLines().length === forwarded.length + 2, 'response and malformed frame forwarded');
+  await until(() => h.forwardedLines().length === 2, 'response and malformed frame forwarded');
   assert.ok(h.forwardedLines().includes('not-json'));
-  h.respond('prompt', { messageId: 'message-1' });
-  h.notify('session.event', { sessionId: 'session-a', seq: 2 });
-  await until(() => h.frames().length === 3, 'stock response and notification pass through');
-  assert.deepEqual(h.frames().slice(1), [
-    { jsonrpc: '2.0', id: 'prompt', result: { messageId: 'message-1' } },
-    { jsonrpc: '2.0', method: 'session.event', params: { sessionId: 'session-a', seq: 2 } },
-  ]);
+  assert.equal(h.outputText().trim().split('\n').filter(Boolean).length, 1, 'only the unknown-method response is on stdout');
+});
+
+test('the five absorbed methods are proxied, validated and normalized; nothing is forwarded verbatim', async (t) => {
+  const h = harness(t);
+  // Subscribe first so initialize reports the OVSA event capability.
+  h.input.write(request(DSH_METHODS.hello, { capabilities: { events: true } }, 'hello'));
+  await until(() => h.frames().length === 1, 'hello');
+  const hello = h.frames()[0].result;
+  assert.equal(hello.methods.length, 19);
+  assert.ok(hello.methods.includes(DSH_METHODS.initialize));
+  assert.ok(hello.methods.includes(DSH_METHODS.prompt));
+
+  // initialize: validates required fields, owns approvalRequests and
+  // normalizes the stock serverInfo with protocol/capabilities.
+  h.input.write(request(DSH_METHODS.initialize, { cwd: '/workspace', provider: 'deepseek-official', model: 'deepseek-flash', approvalRequests: false }, 'init'));
+  await until(() => h.forwardedRequests(DSH_METHODS.initialize).length === 1, 'stock initialize');
+  let stockRequest = h.forwardedRequests(DSH_METHODS.initialize)[0];
+  assert.deepEqual(stockRequest.params, {
+    cwd: '/workspace', provider: 'deepseek-official', model: 'deepseek-flash', approvalRequests: true,
+  });
+  h.respond(stockRequest.id, { serverInfo: { name: 'deepseek-harness-sdk-runtime', version: '0.0.1' } });
+  await until(() => h.frames().some(frame => frame.id === 'init'), 'initialize response');
+  assert.deepEqual(h.frames().find(frame => frame.id === 'init').result, {
+    serverInfo: { name: 'deepseek-harness-sdk-runtime', version: '0.0.1' },
+    protocol: DSH_PROTOCOL,
+    capabilities: expectedBridgeCapabilities(DSH_OVSA_EVENT_TYPES),
+  });
+  for (const [id, params] of [
+    ['init-empty', {}],
+    ['init-unknown', { cwd: '/workspace', provider: 'p', model: 'm', extra: 1 }],
+    ['init-bad-max', { cwd: '/workspace', provider: 'p', model: 'm', maxTokens: 0 }],
+  ]) {
+    h.input.write(request(DSH_METHODS.initialize, params, id));
+    await until(() => h.frames().some(frame => frame.id === id), `${id} response`);
+    const frame = h.frames().find(frame => frame.id === id);
+    assert.equal(frame.error?.code, -32602, id);
+    assert.deepEqual(frame.error?.data, { code: 'INVALID_PARAMS' }, id);
+  }
+  assert.equal(h.forwardedRequests(DSH_METHODS.initialize).length, 1, 'invalid initialize never reaches stock');
+
+  // session/prompt: text-only, validates before proxying, normalizes messageId.
+  h.input.write(request(DSH_METHODS.prompt, {
+    sessionId: ' session-p ', contentBlocks: [{ type: 'text', text: 'hello' }], timeZone: 'UTC',
+  }, 'prompt'));
+  await until(() => h.forwardedRequests(DSH_METHODS.prompt).length === 1, 'stock prompt');
+  stockRequest = h.forwardedRequests(DSH_METHODS.prompt)[0];
+  assert.deepEqual(stockRequest.params, {
+    sessionId: 'session-p', contentBlocks: [{ type: 'text', text: 'hello' }], timeZone: 'UTC',
+  });
+  h.respond(stockRequest.id, { messageId: 'message-1' });
+  await until(() => h.frames().some(frame => frame.id === 'prompt'), 'prompt response');
+  assert.deepEqual(h.frames().find(frame => frame.id === 'prompt').result, { messageId: 'message-1' });
+  for (const [id, params] of [
+    ['prompt-empty', { sessionId: 'session-p', contentBlocks: [] }],
+    ['prompt-image', { sessionId: 'session-p', contentBlocks: [{ type: 'image', data: 'x' }] }],
+    ['prompt-unknown', { sessionId: 'session-p', contentBlocks: [{ type: 'text', text: 'hi' }], extra: true }],
+  ]) {
+    h.input.write(request(DSH_METHODS.prompt, params, id));
+    await until(() => h.frames().some(frame => frame.id === id), `${id} response`);
+    const frame = h.frames().find(frame => frame.id === id);
+    assert.equal(frame.error?.code, -32602, id);
+    assert.deepEqual(frame.error?.data, { code: 'INVALID_PARAMS' }, id);
+  }
+  assert.equal(h.forwardedRequests(DSH_METHODS.prompt).length, 1, 'invalid prompt never reaches stock');
+
+  // session/resume: stock `{}` -> {sessionId,resumed:true}; errors are mapped.
+  h.input.write(request(DSH_METHODS.resume, { sessionId: 'session-r' }, 'resume'));
+  await until(() => h.forwardedRequests(DSH_METHODS.resume).length === 1, 'stock resume');
+  stockRequest = h.forwardedRequests(DSH_METHODS.resume)[0];
+  assert.deepEqual(stockRequest.params, { sessionId: 'session-r' });
+  h.respond(stockRequest.id, {});
+  await until(() => h.frames().some(frame => frame.id === 'resume'), 'resume response');
+  assert.deepEqual(h.frames().find(frame => frame.id === 'resume').result, { sessionId: 'session-r', resumed: true });
+  const resumeErrors = [
+    ['resume-missing', 'session-r', 'session "session-r" not found', -32603, { code: 'SESSION_NOT_FOUND' }],
+    ['resume-open', 'session-r', 'SDK session is already open or opening: session-r', -32603, { code: 'SESSION_EXISTS' }],
+    ['resume-subagent', 'session-r', 'subagent session "session-r" cannot be resumed directly; resume its root session instead', -32602, { code: 'INVALID_PARAMS' }],
+  ];
+  for (const [id, sessionId, message, code, data] of resumeErrors) {
+    const before = h.forwardedRequests(DSH_METHODS.resume).length;
+    h.input.write(request(DSH_METHODS.resume, { sessionId }, id));
+    await until(() => h.forwardedRequests(DSH_METHODS.resume).length === before + 1, `${id} forwarded`);
+    const forwarded = h.forwardedRequests(DSH_METHODS.resume).at(-1);
+    h.fail(forwarded.id, { code: -32603, message });
+    await until(() => h.frames().some(frame => frame.id === id), `${id} response`);
+    assert.deepEqual(h.frames().find(frame => frame.id === id).error, { code, message, data }, id);
+  }
+  h.input.write(request(DSH_METHODS.resume, { sessionId: 'session-r', bogus: true }, 'resume-bad'));
+  await until(() => h.frames().some(frame => frame.id === 'resume-bad'), 'resume bad params');
+  assert.deepEqual(h.frames().find(frame => frame.id === 'resume-bad').error?.data, { code: 'INVALID_PARAMS' });
+
+  // session/working-directory/get: stock {cwd} -> {sessionId,cwd}.
+  h.input.write(request(DSH_METHODS.workingDirectoryGet, { sessionId: 'session-w' }, 'cwd'));
+  await until(() => h.forwardedRequests(DSH_METHODS.workingDirectoryGet).length === 1, 'stock cwd');
+  stockRequest = h.forwardedRequests(DSH_METHODS.workingDirectoryGet)[0];
+  assert.deepEqual(stockRequest.params, { sessionId: 'session-w' });
+  h.respond(stockRequest.id, { cwd: '/work' });
+  await until(() => h.frames().some(frame => frame.id === 'cwd'), 'cwd response');
+  assert.deepEqual(h.frames().find(frame => frame.id === 'cwd').result, { sessionId: 'session-w', cwd: '/work' });
+
+  // shutdown: {ok:true} is flushed before stock sees the native shutdown; the
+  // stock answer settles the proxy internally and is not forwarded twice.
+  h.input.write(request(DSH_METHODS.shutdown, {}, 'sd'));
+  await until(() => h.forwardedRequests(DSH_METHODS.shutdown).length === 1, 'stock shutdown');
+  assert.deepEqual(h.frames().find(frame => frame.id === 'sd')?.result, { ok: true },
+    'response is already flushed when stock receives shutdown');
+  stockRequest = h.forwardedRequests(DSH_METHODS.shutdown)[0];
+  h.respond(stockRequest.id, {});
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(h.frames().filter(frame => frame.id === 'sd').length, 1, 'stock answer is not forwarded');
+  h.input.write(request(DSH_METHODS.shutdown, { extra: true }, 'sd-bad'));
+  await until(() => h.frames().some(frame => frame.id === 'sd-bad'), 'invalid shutdown response');
+  assert.equal(h.frames().find(frame => frame.id === 'sd-bad').error?.code, -32602);
+  assert.equal(h.forwardedRequests(DSH_METHODS.shutdown).length, 1, 'invalid shutdown never reaches stock');
+});
+
+test('session/wait strict success payload: empty shapes normalize, any non-empty shape is an error', async (t) => {
+  const h = harness(t);
+  const cases = [
+    ['empty', {}, { result: { idle: true } }],
+    ['null', null, { result: { idle: true } }],
+    ['undefined', undefined, { result: { idle: true } }],
+    ['explicit-idle', { idle: true }, { result: { idle: true } }],
+    ['weird', { weird: 1 }, { error: { code: -32603, message: 'session/wait returned an unexpected success payload', data: { code: 'BRIDGE_ERROR' } } }],
+    ['array', [], { error: { code: -32603, message: 'session/wait returned an unexpected success payload', data: { code: 'BRIDGE_ERROR' } } }],
+    ['idle-false', { idle: false }, { error: { code: -32603, message: 'session/wait returned an unexpected success payload', data: { code: 'BRIDGE_ERROR' } } }],
+  ];
+  for (const [id, result, expected] of cases) {
+    h.input.write(request(DSH_METHODS.wait, { sessionId: `s-${id}` }, id));
+    await until(() => h.forwardedRequests(DSH_METHODS.wait).some(frame => frame.params.sessionId === `s-${id}`), `${id} forwarded`);
+    const forwarded = h.forwardedRequests(DSH_METHODS.wait).find(frame => frame.params.sessionId === `s-${id}`);
+    h.respond(forwarded.id, result);
+    await until(() => h.frames().some(frame => frame.id === id), `${id} response`);
+    const frame = h.frames().find(frame => frame.id === id);
+    if (expected.result !== undefined) {
+      assert.deepEqual(frame.result, expected.result, id);
+      assert.equal(frame.error, undefined, id);
+    } else {
+      assert.deepEqual(frame.error, expected.error, id);
+      assert.equal(frame.result, undefined, id);
+    }
+  }
 });
 
 test('createBridgeHandlers accepts an injected proxy and normalizes success and failures in isolation', async () => {
@@ -333,7 +468,8 @@ test('createBridgeHandlers accepts an injected proxy and normalizes success and 
   const noProxy = createBridgeHandlers({ ctx: {}, agents: new Map(), createUserMessage })[DSH_METHODS.wait];
   await assert.rejects(
     () => noProxy({ sessionId: 'session-a' }),
-    error => error.code === -32603 && /cannot reach the stock server/.test(error.message),
+    error => error.code === -32603 && /cannot reach the stock server/.test(error.message)
+      && error.data?.code === 'BRIDGE_ERROR',
   );
 });
 
