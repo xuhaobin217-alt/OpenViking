@@ -121,10 +121,13 @@ test('all 20 methods are bridge-owned and none are forwarded verbatim', () => {
     assert.equal(DSH_METHOD_OWNER[method], 'bridge', method);
   }
   const advertised = Object.values(DSH_METHODS).filter(method => method !== DSH_METHODS.hello).sort();
-  assert.deepEqual([...DSH_BRIDGE_DAEMON_METHODS].sort(), advertised);
-  assert.deepEqual([...DSH_BRIDGE_CLI_METHODS].sort(), advertised);
-  assert.equal(DSH_BRIDGE_DAEMON_METHODS.length, 19);
+  // Daemon session set = 15; CLI/control/settings handshake = all 19.
+  assert.equal(DSH_BRIDGE_DAEMON_METHODS.length, 15);
   assert.equal(DSH_BRIDGE_CLI_METHODS.length, 19);
+  assert.deepEqual([...DSH_BRIDGE_CLI_METHODS].sort(), advertised);
+  assert.ok(DSH_BRIDGE_DAEMON_METHODS.every(method => advertised.includes(method)));
+  assert.ok(!DSH_BRIDGE_DAEMON_METHODS.includes(DSH_METHODS.credentialsSet));
+  assert.ok(!DSH_BRIDGE_DAEMON_METHODS.includes(DSH_METHODS.settingsMutate));
   // The owner table is a partition of DSH_METHODS.
   assert.deepEqual(Object.keys(DSH_METHOD_OWNER).sort(), Object.values(DSH_METHODS).sort());
 });

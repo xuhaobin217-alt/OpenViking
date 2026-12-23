@@ -209,10 +209,20 @@ test('every method the daemon names has an owner, and the caller lists are subse
   assert.equal(DSH_STOCK_METHODS, FORWARDED_NATIVE_METHODS, 'the old stock list is the retired empty alias');
   assert.equal(DSH_UPSTREAM_METHODS, FORWARDED_NATIVE_METHODS);
   const advertised = Object.values(DSH_METHODS).filter(method => method !== DSH_METHODS.hello).sort();
-  assert.deepEqual([...DSH_BRIDGE_DAEMON_METHODS].sort(), advertised);
+  // The daemon session client needs the 15 session/turn/model/handshake
+  // methods; the CLI/control/settings handshake needs all 19 (it reads and
+  // writes settings/credentials). A read-only probe is the daemon set plus
+  // `settings/describe`, so it must not require the credential write methods.
+  const settingsMethods = [DSH_METHODS.settingsDescribe, DSH_METHODS.settingsMutate,
+    DSH_METHODS.credentialsSet, DSH_METHODS.credentialsUnset];
+  assert.deepEqual([...DSH_BRIDGE_DAEMON_METHODS].sort(),
+    advertised.filter(method => !settingsMethods.includes(method)));
   assert.equal(new Set(DSH_BRIDGE_DAEMON_METHODS).size, DSH_BRIDGE_DAEMON_METHODS.length);
+  assert.equal(DSH_BRIDGE_DAEMON_METHODS.length, 15);
   assert.deepEqual([...DSH_BRIDGE_CLI_METHODS].sort(), advertised);
   assert.equal(new Set(DSH_BRIDGE_CLI_METHODS).size, DSH_BRIDGE_CLI_METHODS.length);
+  assert.equal(DSH_BRIDGE_CLI_METHODS.length, 19);
+  assert.ok(DSH_BRIDGE_DAEMON_METHODS.every(method => DSH_BRIDGE_CLI_METHODS.includes(method)));
   for (const method of DSH_BRIDGE_DAEMON_METHODS) assert.equal(DSH_METHOD_OWNER[method], 'bridge', method);
   for (const method of DSH_BRIDGE_CLI_METHODS) assert.ok(ownedBy('bridge').includes(method), method);
   // A method is answered by exactly one side, so a caller never needs a

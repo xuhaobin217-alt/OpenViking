@@ -193,19 +193,28 @@ export const DSH_SESSION_BIND_METHOD = DSH_METHODS.bind;
 export const DSH_SESSION_ABANDON_METHOD = DSH_METHODS.abandon;
 export const DSH_SESSION_AUTHORITY_METHOD = DSH_METHODS.authority;
 export const DSH_SESSION_RELEASE_METHOD = DSH_METHODS.release;
+// Methods the daemon session client itself invokes during a runtime session
+// (all session lifecycle, turn, model and handshake calls). Settings and
+// credentials are a separate control surface: a runtime can run a session
+// without them, and a keyless read-only probe must not require the credential
+// write methods (B9a). The CLI/control handshake adds those four
+// (DSH_BRIDGE_CLI_METHODS). Every one of the 19 non-hello methods is still
+// bridge-owned and advertised by hello.
 export const DSH_BRIDGE_DAEMON_METHODS = Object.freeze([
   DSH_METHODS.steer, DSH_METHODS.cancel, DSH_METHODS.prompt, DSH_METHODS.wait,
   DSH_METHODS.resume, DSH_METHODS.workingDirectoryGet,
   DSH_METHODS.models, DSH_METHODS.modelInfo, DSH_METHODS.modelSelect,
   DSH_METHODS.bind, DSH_METHODS.abandon, DSH_METHODS.authority, DSH_METHODS.release,
-  DSH_METHODS.settingsDescribe, DSH_METHODS.settingsMutate,
-  DSH_METHODS.credentialsSet, DSH_METHODS.credentialsUnset,
   DSH_METHODS.initialize, DSH_METHODS.shutdown,
 ]);
-// The CLI/control handshake speaks the same complete OVSA method set the
-// daemon does; a subset handshake would let a bridge omit a method the CLI
-// or control path invokes later.
-export const DSH_BRIDGE_CLI_METHODS = DSH_BRIDGE_DAEMON_METHODS;
+// The CLI/control/settings handshake speaks the complete OVSA method set: it
+// reads and writes settings and credentials, so those four methods are
+// required there (and only there).
+export const DSH_BRIDGE_CLI_METHODS = Object.freeze([
+  ...DSH_BRIDGE_DAEMON_METHODS,
+  DSH_METHODS.settingsDescribe, DSH_METHODS.settingsMutate,
+  DSH_METHODS.credentialsSet, DSH_METHODS.credentialsUnset,
+]);
 
 // Every daemon-visible method is answered by the bridge (20/20). The bridge
 // still proxies several of them to stock internally, but stock no longer owns
