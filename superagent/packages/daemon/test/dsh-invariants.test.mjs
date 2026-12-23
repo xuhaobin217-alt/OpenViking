@@ -635,11 +635,11 @@ describe('router/task session ledger owner claim (SB)', () => {
     assert.ok(!second.created);
     assert.equal(book.publishTask(first, { sessionId: 'stale-A' }), false, 'a stale publish changes nothing');
     assert.equal(book.clearTask(first), false, 'a stale clear changes nothing');
-    assert.equal(store.getScopedSession('task:task-sb1').sessionId, 'session-A');
+    assert.equal(book.taskSession('task-sb1').sessionId, 'session-A');
     assert.equal(book.publishTask(second, { sessionId: 'session-B' }), true);
-    assert.equal(store.getScopedSession('task:task-sb1').sessionId, 'session-B');
+    assert.equal(book.taskSession('task-sb1').sessionId, 'session-B');
     assert.equal(book.clearTask(second), true);
-    assert.equal(store.getScopedSession('task:task-sb1').sessionId, null);
+    assert.equal(book.taskSession('task-sb1').sessionId, null);
   });
 
   it('SB2: a claim is monotonic in generation and keeps the row it did not create', (t) => {
@@ -652,7 +652,7 @@ describe('router/task session ledger owner claim (SB)', () => {
     assert.ok(first.generation < second.generation && second.generation < third.generation, 'generation increases');
     assert.ok(!second.created && !third.created, 'only the first claim creates the row');
     assert.equal(book.releaseTaskClaim(second), false, 'releaseTaskClaim leaves a row it did not create');
-    assert.ok(store.getScopedSession('task:task-sb2'), 'the row still exists');
+    assert.ok(book.taskSession('task-sb2'), 'the row still exists');
   });
 
   it('SB3: releaseTaskClaim deletes only the row that claim created', (t) => {
@@ -661,12 +661,12 @@ describe('router/task session ledger owner claim (SB)', () => {
     const created = book.claimTask('task-sb3', 'owner-A');
     assert.ok(created.created);
     assert.equal(book.releaseTaskClaim(created), true);
-    assert.equal(store.getScopedSession('task:task-sb3'), null);
+    assert.equal(book.taskSession('task-sb3'), null);
     const existing = book.claimTask('task-sb3', 'owner-B');
     book.publishTask(existing, { sessionId: 'session-B' });
     const later = book.claimTask('task-sb3', 'owner-C');
     assert.equal(book.releaseTaskClaim(later), false, 'a claim over an existing row is not released by deleting it');
-    assert.equal(store.getScopedSession('task:task-sb3').sessionId, 'session-B');
+    assert.equal(book.taskSession('task-sb3').sessionId, 'session-B');
   });
 
   it('SB4: a seeded claim/publish/clear interleaving keeps the last claim authoritative', (t) => {
@@ -685,14 +685,14 @@ describe('router/task session ledger owner claim (SB)', () => {
       } else if (action < 0.75) {
         const sessionId = `session-${owner}-${step}`;
         const applied = book.publishTask(current, { sessionId });
-        assert.equal(applied, current.owner === store.getScopedSession('task:task-sb4').owner);
+        assert.equal(applied, current.owner === book.taskSession('task-sb4').owner);
         if (applied) expected = { sessionId };
       } else {
         const applied = book.clearTask(current);
-        assert.equal(applied, current.owner === store.getScopedSession('task:task-sb4').owner);
+        assert.equal(applied, current.owner === book.taskSession('task-sb4').owner);
         if (applied) expected = { sessionId: null };
       }
-      const row = store.getScopedSession('task:task-sb4');
+      const row = book.taskSession('task-sb4');
       assert.equal(row.owner, current.owner, 'the current claim owns the row');
       if (expected) assert.equal(row.sessionId, expected.sessionId, 'only the owner’s write is visible');
     }
@@ -707,7 +707,7 @@ describe('router/task session ledger owner claim (SB)', () => {
     assert.equal(book.publishTask(turnOne, { sessionId: 'session-late' }), true,
       'a reused-lease turn’s late write passes the fence');
     assert.equal(book.publishTask(turnTwo, { sessionId: 'session-2' }), true);
-    assert.equal(store.getScopedSession('task:task-sb5').sessionId, 'session-2');
+    assert.equal(book.taskSession('task-sb5').sessionId, 'session-2');
     // The assumption that makes this safe: the scheduler runs one turn per task.
     const routerBook = book;
     assert.equal(routerBook.entriesOf(taskScope('task-sb5')).length, 0, 'the registry is process-only');
@@ -723,10 +723,10 @@ describe('worker session reuse and stop (SR)', () => {
   it('SR1: a successful turn publishes its session; the next turn resumes it on one lease', async (t) => {
     const store = ledgerStore(t);
     const client = workerClient();
-    const { start } = workerPool(t, { client, store });
+    const { start, book } = workerPool(t, { client, store });
     const first = await start({}, { authority: 'token-1' });
     assert.equal(first.error, null);
-    assert.equal(store.getScopedSession('task:task-1').sessionId, first.nativeSession);
+    assert.equal(book.taskSession('task-1').sessionId, first.nativeSession);
     const second = await start({ native_session: first.nativeSession }, { authority: 'token-2' });
     assert.equal(second.error, null);
     assert.equal(client.leases.length, 1, 'the turn reused the task’s lease');
@@ -738,7 +738,7 @@ describe('worker session reuse and stop (SR)', () => {
   it('SR2: a connection lost mid-turn keeps the recorded session, and the retry resumes it', async (t) => {
     const store = ledgerStore(t);
     const client = workerClient();
-    const { start } = workerPool(t, { client, store });
+    const { start, book } = workerPool(t, { client, store });
     const first = await start({}, { authority: 'token-1' });
     assert.equal(first.error, null);
     const session = first.nativeSession;
@@ -747,7 +747,7 @@ describe('worker session reuse and stop (SR)', () => {
     const lost = await start({ native_session: session }, { authority: 'token-2' });
     assert.equal(lost.connectionLost, true, 'a lost connection is classified transient');
     assert.equal(lost.nativeSession, session, 'the result still names the session it was in');
-    const row = store.getScopedSession('task:task-1');
+    const row = book.taskSession('task-1');
     assert.equal(row.sessionId, session,
       'the lost turn keeps the checkpoint so the retry can resume it');
     // The daemon restarts the client and the scheduler retries the turn: the
@@ -762,25 +762,25 @@ describe('worker session reuse and stop (SR)', () => {
     assert.equal(client.leases.at(-1).calls.includes('resume'), true,
       'it resumed the recorded session');
     assert.equal(client.leases.at(-1).calls.includes('open'), false);
-    assert.equal(store.getScopedSession('task:task-1').sessionId, session);
+    assert.equal(book.taskSession('task-1').sessionId, session);
   });
 
   it('SR3: a stop while the lease is opening leaves no claim row to shadow a pre-ledger projection', async (t) => {
     const store = ledgerStore(t);
     const client = workerClient({ holdOpen: true });
-    const { start, startHandle } = workerPool(t, { client, store });
+    const { start, startHandle, book } = workerPool(t, { client, store });
     // A task from before the ledger: its resume target is the task row, and the
     // first claim creates the (empty) ledger row for it.
     const handle = startHandle({ native_session: 'pre-ledger-session' }, { authority: 'token-1' });
     await tick();
-    assert.ok(store.getScopedSession('task:task-1'), 'the claim created the ledger row');
-    assert.equal(store.getScopedSession('task:task-1').sessionId, null);
+    assert.ok(book.taskSession('task-1'), 'the claim created the ledger row');
+    assert.equal(book.taskSession('task-1').sessionId, null);
     // A daemon shutdown arrives between the lease opening and its first input.
     handle.stop();
     client.leases[0].resolveOpen();
     const stopped = await handle.done;
     assert.equal(stopped.error, 'stopped', 'the turn reports a stop, not a failure');
-    assert.equal(store.getScopedSession('task:task-1'), null,
+    assert.equal(book.taskSession('task-1'), null,
       'the empty claim row is released so it cannot shadow the projection');
     // The lease that restored the projection is not sealed by the stop; the
     // next turn reuses it and the projection stays the resume target.
@@ -793,7 +793,7 @@ describe('worker session reuse and stop (SR)', () => {
     assert.equal(client.leases[0].sessionId, 'pre-ledger-session');
     assert.equal(client.leases[0].calls.includes('resume'), true);
     assert.equal(client.leases[0].calls.includes('open'), false);
-    assert.equal(store.getScopedSession('task:task-1').sessionId, 'pre-ledger-session');
+    assert.equal(book.taskSession('task-1').sessionId, 'pre-ledger-session');
   });
 });
 
@@ -951,7 +951,7 @@ function workerPool(t, { client, limit, store = null }) {
   const startHandle = (taskFields, { prompt = 'p', authority = 'token-1', policy = 'policy' } = {}) =>
     pool.start({ task: task(taskFields), prompt, authority, policy, model: null, effort: null });
   const start = (taskFields, options = {}) => startHandle(taskFields, options).done;
-  return { pool, dir, config, task, start, startHandle };
+  return { pool, dir, config, task, start, startHandle, book };
 }
 
 describe('authority refresh per turn (AU)', () => {
@@ -985,7 +985,7 @@ describe('authority refresh per turn (AU)', () => {
   it('AU3: a failed authority refresh keeps the resumable session and the next turn retries it', async (t) => {
     const store = ledgerStore(t);
     const client = workerClient({ sealOnRelease: true });
-    const { start } = workerPool(t, { client, store });
+    const { start, book } = workerPool(t, { client, store });
     const first = await start({}, { authority: 'token-1' });
     assert.equal(first.error, null);
     const session = first.nativeSession;
@@ -995,7 +995,7 @@ describe('authority refresh per turn (AU)', () => {
     const second = await start({ native_session: session }, { authority: 'token-2' });
     assert.match(second.error, /timed out/);
     assert.equal(second.connectionLost, false);
-    const row = store.getScopedSession('task:task-1');
+    const row = book.taskSession('task-1');
     assert.equal(row.sessionId, session, 'the ledger still records the session it can resume');
     // A failed refresh is passing, not the session's verdict: the reused lease
     // stays open, no release seals it, and the next turn retries the refresh.
@@ -1009,7 +1009,7 @@ describe('authority refresh per turn (AU)', () => {
     assert.equal(third.nativeSession, session);
     assert.equal(client.leases.length, 1, 'it reused the same lease');
     assert.equal(client.leases[0].calls.includes('authority:token-3'), true);
-    assert.equal(store.getScopedSession('task:task-1').sessionId, session);
+    assert.equal(book.taskSession('task-1').sessionId, session);
     const fourth = await start({ native_session: session }, { authority: 'token-4' });
     assert.equal(fourth.error, null);
     assert.equal(client.leases.length, 1);

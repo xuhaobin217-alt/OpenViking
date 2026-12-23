@@ -1,11 +1,11 @@
 // Copyright (c) 2026 Beijing Volcano Engine Technology Co., Ltd.
 // SPDX-License-Identifier: AGPL-3.0
 
-// Property tests for the durable session ledger's crash windows (SPEC §5.9):
+// Property tests for the DSH session ledger's crash windows (SPEC §5.9):
 // a pre-ledger projection stays the resume target until a turn really runs,
-// a restart re-owns the router row, a downgrade is reconciled on open, the
-// native handle stays paired with the ledger session, and a task moving off
-// DSH retires its session.
+// a restart owns the router session, a downgrade stays readable, the native
+// handle stays paired with the current session, and a task moving off DSH
+// retires its session.
 
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -150,17 +150,19 @@ test('property: a pre-ledger checkpoint survives until a turn really runs', asyn
         const task = { id: 't1', runtime: 'dsh', native_session: preLedger ? projection : null,
           workdir: '/tmp/w/t1', turns: 1 };
         if (!preLedger) {
-          const seed = store.claimScopedSession({ scopeKey: 'task:t1', kind: 'task', taskId: 't1', owner: 'seed-turn' });
-          store.publishScopedSession(seed, { sessionId: 'seed-session' });
+          const seedBook = new DshSessionBook({ client: { lease() { throw new Error('no lease'); } }, store });
+          const seed = seedBook.claimTask('t1', 'seed-turn');
+          seedBook.publishTask(seed, { sessionId: 'seed-session' });
+          seedBook.closeLedger();
         }
         // The resume target the book says is authoritative right now: the
         // ledger row if there is one (even an empty one), else the projection
         // for a task from before the ledger.
-        const currentTarget = () => {
-          const row = store.getScopedSession('task:t1');
+        const currentTarget = (book) => {
+          const row = book.taskSession('t1');
           return row ? row.sessionId ?? null : task.native_session ?? null;
         };
-        let expectedTarget = currentTarget();
+        let expectedTarget = preLedger ? (task.native_session ?? null) : 'seed-session';
 
         for (let index = 0; index < outcomes.length; index += 1) {
           const outcome = outcomes[index];
@@ -169,6 +171,7 @@ test('property: a pre-ledger checkpoint survives until a turn really runs', asyn
           const client = scriptedWorkerClient();
           const book = new DshSessionBook({ client, store });
           const pool = new DshWorkerPool({ client, config: poolConfig, book });
+          expectedTarget = currentTarget(book);
           const current = { ...task, native_session: preLedger ? projection : null, turns: index + 1 };
           // A resume-path failure needs something to resume: with no target the
           // turn opens a fresh session and the scripted failure never fires.
@@ -191,7 +194,7 @@ test('property: a pre-ledger checkpoint survives until a turn really runs', asyn
             authority: `tok-${index}`, policy: 'P' });
           if (outcome === 'stopped') handle.stop();
           const result = await handle.done;
-          const row = store.getScopedSession('task:t1');
+          const row = book.taskSession('t1');
           // The resume target is the book's answer, not a stale projection: an
           // empty authoritative row must open a fresh session, never resume the
           // task's old projection. A stopped turn never acquires a lease.
@@ -217,21 +220,22 @@ test('property: a pre-ledger checkpoint survives until a turn really runs', asyn
           } else if (effective === 'transientResume' || outcome === 'transientAuthority') {
             assert.ok(result.error, 'the turn reports its failure');
             assert.equal(Boolean(result.sessionLost), false, 'a passing failure is not a lost session');
-            assert.equal(currentTarget(), expectedTarget,
+            assert.equal(currentTarget(book), expectedTarget,
               'a passing failure keeps whatever checkpoint was authoritative before');
           } else if (effective === 'connectionLost') {
             assert.equal(result.connectionLost, true, 'a lost connection is reported as such');
-            assert.equal(currentTarget(), expectedTarget, 'a lost connection keeps the checkpoint');
+            assert.equal(currentTarget(book), expectedTarget, 'a lost connection keeps the checkpoint');
           } else {
             assert.equal(result.error, 'stopped');
-            assert.equal(currentTarget(), expectedTarget, 'a stopped turn never clears a checkpoint');
+            assert.equal(currentTarget(book), expectedTarget, 'a stopped turn never clears a checkpoint');
           }
           // A pre-ledger task's first claim must not shadow its projection:
           // after any turn that did not publish, the target is still the
           // projection, never an empty authoritative row.
           if (preLedger && expectedTarget === projection) {
-            assert.equal(store.getScopedSession('task:t1')?.sessionId ?? projection, projection);
+            assert.equal(book.taskSession('t1')?.sessionId ?? projection, projection);
           }
+          book.closeLedger();
           await pool.close();
         }
       } finally {
@@ -248,7 +252,7 @@ function bootCase(rng) {
   return { epochs, downgrade: rng.bool(0.5), clearOnDowngrade: rng.bool(0.4) };
 }
 
-test('property: a restarted generation owns the router row and reconciles a downgrade', async (t) => {
+test('property: a restarted generation owns the router session and a downgrade stays readable', async (t) => {
   const { open, file } = tempStore(t);
   await checkProperty({
     name: 'router boot re-own and downgrade reconcile',
@@ -271,7 +275,7 @@ test('property: a restarted generation owns the router row and reconciles a down
             assert.equal(store.publishOwnedSession({
               runtime: 'dsh', authorityToken: token, sessionId: lastSession,
               policyHash: 'policy', epoch,
-            }), true, 'the new generation owns the row it inherited');
+            }), true, 'the new generation owns the session it inherited');
             assert.equal(store.advanceOwnedSessionAcceptance({
               runtime: 'dsh', authorityToken: token, sessionId: lastSession,
               epoch, acceptedThroughSeq: generation * 3,
@@ -296,7 +300,7 @@ test('property: a restarted generation owns the router row and reconciles a down
           }), true);
           assert.equal(store.getGlobalSession().sessionId, sessionId);
           assert.equal(store.getNativeSessionId(), `native-${generation}`,
-            'the native handle mirrors the ledger session');
+            'the native handle belongs to the current global session');
           lastSession = sessionId;
 
           // A stale token from an earlier generation cannot write back.
@@ -315,7 +319,6 @@ test('property: a restarted generation owns the router row and reconciles a down
             if (downgrade) {
               // A 0.5.8 daemon knows nothing of the ledger: it writes meta only.
               const raw = new Store(dbFile, quiet);
-              raw.db.prepare("DELETE FROM session_ledger WHERE scope_key = 'router'").run();
               if (clearOnDowngrade) {
                 raw.db.prepare("DELETE FROM meta WHERE key IN ('global_session_id','global_session_runtime','global_policy_hash','global_session_ready')").run();
               }
@@ -323,13 +326,13 @@ test('property: a restarted generation owns the router row and reconciles a down
             }
             store = open(dbFile);
             if (downgrade) {
-              const migrated = store.getScopedSession('router');
+              const session = store.getGlobalSession();
               if (clearOnDowngrade) {
-                assert.equal(migrated?.sessionId ?? null, null, 'a downgrade that cleared the session is reconciled');
+                assert.equal(session.sessionId, null, 'a downgrade that cleared the session is not resurrected');
                 lastSession = null;
               } else {
-                assert.equal(migrated?.sessionId, lastSession,
-                  'a downgrade that wrote only meta is reconciled into the ledger on open');
+                assert.equal(session.sessionId, lastSession,
+                  'a downgrade that wrote only meta is read back from meta on open');
               }
             }
           }
@@ -369,6 +372,7 @@ test('property: retiring a task scope resets its generation and never resumes th
         assert.equal(again.created, true);
         assert.equal(book.publishTask(again, { sessionId: 'fresh' }), true);
         assert.equal(book.taskSession('t1').sessionId, 'fresh');
+        book.closeLedger();
       } finally {
         store.close();
       }
