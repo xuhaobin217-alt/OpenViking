@@ -4,8 +4,16 @@
 // A stand-in for the shared DSH session client in review-regression tests: it
 // starts stopped like the daemon's client at a worker-only boot, records every
 // lease, and answers each prompt with a completed turn. No DSH process exists.
+//
+// S1: the wire is OVSA, not DSH's native `session.event`. `lease.emit` runs the
+// production translator and the daemon-side continuity tracker (the same parts
+// `SessionLease._notify` runs) so the fake cannot drift from the real wire:
+// native events are dropped, whitelisted ones take the next contiguous `seq`.
 
 import { randomUUID } from 'node:crypto';
+import { DSH_OVSA_NOTIFICATIONS } from '../../src/dsh-contract.mjs';
+import { DshEventStream } from '../../src/dsh-event-stream.mjs';
+import { translateDshEvent } from '../../src/dsh-plugin/events.mjs';
 
 export function createReviewDshClient({ running = false, reply = null } = {}) {
   let sessionSeq = 0;
@@ -35,13 +43,19 @@ export function createReviewDshClient({ running = false, reply = null } = {}) {
     onConnectionLost(fn) { lost.add(fn); return () => lost.delete(fn); },
     lease(spec) {
       sessionSeq += 1;
+      const sessionId = `review-session-${sessionSeq}`;
       const lease = {
         spec,
-        sessionId: `review-session-${sessionSeq}`,
+        sessionId,
         attempt: `review-attempt-${sessionSeq}`,
         state: 'new',
         authority: spec.authority,
         notifications: new Set(),
+        // The continuity tracker a real SessionLease creates with the lease;
+        // the worker reads it directly (`lease.eventStream`) to attribute
+        // losses and take them into the turn outcome.
+        eventStream: new DshEventStream({ sessionId }),
+        ovsaSeq: 0,
         releases: 0,
         opens: 0,
         resumes: [],
@@ -53,6 +67,7 @@ export function createReviewDshClient({ running = false, reply = null } = {}) {
         async resume(sessionId) {
           lease.resumes.push(sessionId);
           lease.sessionId = sessionId;
+          lease.eventStream.sessionId = sessionId;
           lease.state = 'open';
           return { sessionId };
         },
@@ -83,13 +98,35 @@ export function createReviewDshClient({ running = false, reply = null } = {}) {
           lease.notifications.add(fn);
           return () => lease.notifications.delete(fn);
         },
+        noteTurnStart() { return lease.eventStream.noteTurnStart(); },
+        noteTurnEnd() { return lease.eventStream.noteTurnEnd(); },
+        takeEventsLost() { return lease.eventStream.takeEventsLost(); },
         async release() {
           lease.state = 'sealed';
           lease.releases += 1;
         },
         emit(event) {
-          const params = { sessionId: lease.sessionId, event };
-          for (const fn of [...lease.notifications]) fn({ method: 'session.event', params });
+          // S1: the sessions plugin translates each whitelisted DSH event into
+          // an OVSA `{type, payload}` and numbers it contiguously; drop types
+          // never consume a seq. The production translator is imported so this
+          // fixture follows the real mapping instead of a copy of it.
+          const translated = translateDshEvent(event);
+          if (!translated) return;
+          lease.ovsaSeq += 1;
+          const params = {
+            sessionId: lease.sessionId,
+            seq: lease.ovsaSeq,
+            sourceSeq: lease.ovsaSeq,
+            turnId: translated.type === 'user/message' ? null : 1,
+            type: translated.type,
+            payload: translated.payload,
+          };
+          // Like `SessionLease._notify`: the daemon-side continuity tracker
+          // sees the frame before any listener (a duplicate/out-of-order seq
+          // is withheld rather than reduced twice).
+          if (!lease.eventStream.observeEvent(params)) return;
+          const frame = { method: DSH_OVSA_NOTIFICATIONS.event, params };
+          for (const fn of [...lease.notifications]) fn(frame);
         },
       };
       client.leases.push(lease);
