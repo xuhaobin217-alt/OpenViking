@@ -512,8 +512,8 @@ export async function executeCommand(command, runtime, { primary, tasks, worker,
     const selector = parseRuntimeModelSelector(command.arg);
     const lookupName = selector.qualified ? selector.model : selector.raw;
     // The rule of the runtime that will serve the id, applied to the id alone:
-    // the `dsh:`-style qualifier names the runtime, it is not part of the id, so
-    // it must never count against the length bound. Measuring the whole
+    // a runtime qualifier (as in `runtime:model`) names the runtime, it is not
+    // part of the id, so it must never count against the length bound. Measuring the whole
     // `command.arg` made a legal id fail only when it was written qualified, and
     // reported the length problem as a character problem.
     const problem = lookupName ? modelIdProblem(lookupName, current.runtime) : 'empty';

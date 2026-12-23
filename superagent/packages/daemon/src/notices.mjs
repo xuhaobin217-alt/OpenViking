@@ -10,8 +10,8 @@ import { classifyModelError, resolveRuntimeModelTarget } from './runtime-catalog
 export const MODEL_FALLBACK_COOLDOWN_MS = 5 * 60 * 1_000;
 
 // Event-stream loss is a structured terminal failure, not a prose pattern.
-// `dshEventsLostError` (dsh-event-stream.mjs) marks its error with
-// `eventsLost: true` + `eventsLostRanges: [[from, to], …]` + a protocol code;
+// The event-stream loss helper marks its error with `eventsLost: true` +
+// `eventsLostRanges: [[from, to], …]` + a protocol code;
 // the engine carries those fields on TurnInfo and the worker result. Generic
 // failure classifiers key on the fields only: a message that merely looks like
 // a gap (or wraps it in another error) is ordinary text, and a loss whose

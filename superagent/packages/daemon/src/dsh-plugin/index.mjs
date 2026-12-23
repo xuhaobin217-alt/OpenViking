@@ -5,13 +5,13 @@
 // table, the per-session decoration before the first turn, and the authority a
 // reused session takes before its next request.
 
-import { createMcpHandler } from '../actions/mcp.mjs';
+import { createMcpHandler } from './mcp-handler.mjs';
 import {
   DSH_ERROR_CODES, DSH_MODULES_SERVICE, DSH_NOTIFICATIONS, DSH_PRESET_IDS, DSH_SESSION_SERVICE,
   DSH_SESSIONS_ROW_ID, normalizeDshBindAttempt, normalizeDshBindSpec, sameDshBindSpec,
 } from '../dsh-contract.mjs';
-import { routerShellRefusal } from '../dsh-profile.mjs';
-import { ROUTER_WORK_TOOL_BUDGET, RouterToolBudget } from '../router-tool-budget.mjs';
+import { routerShellRefusal } from './shell-guard.mjs';
+import { ROUTER_WORK_TOOL_BUDGET, RouterToolBudget } from './tool-budget.mjs';
 import { createOvsEventStream } from './events.mjs';
 
 export const name = DSH_SESSIONS_ROW_ID;

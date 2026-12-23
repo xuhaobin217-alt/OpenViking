@@ -3,7 +3,8 @@
 
 const count = value => Number.isSafeInteger(value) && value >= 0;
 
-// Claude, Qoder and DSH report fresh input separately from cache reads.
+// Claude, Qoder and the shared client report fresh input separately from cache
+// reads.
 // Sum the reported tokens, but only expose a turn-wide cache count when
 // every contribution is measured. A later zero cannot fill an earlier gap.
 export function addInputUsage(total, input, read, write = 0) {

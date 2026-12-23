@@ -376,8 +376,9 @@ test('the DSH-process modules import only their layer, Node built-ins and the co
   for (const file of bridgeFiles) {
     const top = file === 'packages/daemon/src/dsh-bridge.mjs';
     // L3 debt: the protocol advertises the profile's native tool surface, so it
-    // reads `DSH_TOOL_SURFACE` from dsh-profile (the same import the plugin
-    // already needs). It is a read-only declaration, not a runtime dependency.
+    // reads `DSH_TOOL_SURFACE` from dsh-profile (which derives it from the
+    // platform adapter). It is a read-only declaration, not a runtime
+    // dependency; the sessions plugin itself no longer needs this import.
     const allowed = specifier => specifier.startsWith('node:')
       || specifier === (top ? './dsh-contract.mjs' : '../dsh-contract.mjs')
       || (!top && specifier === '../dsh-profile.mjs')
@@ -390,19 +391,22 @@ test('the DSH-process modules import only their layer, Node built-ins and the co
       assert.ok(allowed(specifier), `${file} imports ${specifier}`);
     }
   }
-  // L3 debt: the sessions plugin still needs the preset/tool-surface
-  // declarations, the MCP adapter and the tool budget. These are known P2
-  // imports, not the target boundary; the test pins them so a new one is a
-  // deliberate change, not a silent slide back into daemon internals.
-  const L3_DEBT = new Set(['../dsh-profile.mjs', '../actions/mcp.mjs', '../router-tool-budget.mjs']);
-  const plugin = sourceText('packages/daemon/src/dsh-plugin/index.mjs');
-  const pluginAllowed = new Set(['node:path', '../dsh-contract.mjs', './events.mjs', ...L3_DEBT]);
-  for (const specifier of importSpecifiers(plugin)) {
-    assert.ok(pluginAllowed.has(specifier), `dsh-plugin/index.mjs imports ${specifier}`);
-  }
-  const events = sourceText('packages/daemon/src/dsh-plugin/events.mjs');
-  for (const specifier of importSpecifiers(events)) {
-    assert.equal(specifier, '../dsh-contract.mjs', `dsh-plugin/events.mjs imports ${specifier}`);
+  // The sessions plugin is self-contained: every module in dsh-plugin may
+  // import only its own layer, the DSH contract, Node built-ins, and the two
+  // package dependencies of the inline-image helper. It never reaches into the
+  // daemon's modules.
+  const pluginDir = path.join(daemonSource, 'dsh-plugin');
+  const pluginFiles = fs.readdirSync(pluginDir).filter(name => name.endsWith('.mjs'))
+    .map(name => `packages/daemon/src/dsh-plugin/${name}`);
+  const packageDeps = new Set(['image-size', '@earendil-works/pi-coding-agent']);
+  for (const file of pluginFiles) {
+    for (const specifier of importSpecifiers(sourceText(file))) {
+      const allowed = specifier.startsWith('node:')
+        || specifier.startsWith('./')
+        || specifier === '../dsh-contract.mjs'
+        || packageDeps.has(specifier);
+      assert.ok(allowed, `${file} imports ${specifier}`);
+    }
   }
 });
 

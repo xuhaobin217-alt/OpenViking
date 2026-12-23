@@ -11,6 +11,7 @@ import { emptyTrash, formatBytes, isDirectory, isDirectoryWithin, moveToTrash, s
 import { classifyWorkerFailure, refusedSetting } from './worker-settings.mjs';
 import { listedModel } from './worker-profiles.mjs';
 import { recentTranscript, TRANSCRIPT_FORMATS } from './worker-transcript.mjs';
+import { taskSessionPortsFor } from './runtime-adapter-wiring.mjs';
 
 // Workers (agents[].scheduler = workers). The main session is the router: it
 // reads every input (through the inbox), answers what is quick, and hands
@@ -376,17 +377,21 @@ export class TaskManager {
     // A daemon note for the router on a report, by the round's origin (the
     // onboarding guide on reports that answer the owner's direct chat).
     reportNote = () => '',
-    // The DSH session book: the authoritative session for a dsh task. The
-    // task row's native_session stays a projection read by cards and handover.
-    sessionBook = null,
+    // Runtime adapters may contribute an authoritative session source per
+    // runtime (a session authority port). Without one, the task row's
+    // native_session projection is the only session state.
+    runtimeAdapters = null,
+    taskSessionPorts = null,
+    ...options
   }) {
     if (!db) throw new TypeError('db is required');
     if (!executor) throw new TypeError('executor is required');
     if (!inbox || inbox.db !== db) throw new TypeError('inbox must share the task database');
     Object.assign(this, {
       db, config, executor, inbox, lineFor, logger, recordActivity, slots, reservedSlots, now, runtimes,
-      reportNote, sessionBook,
+      reportNote,
     });
+    this.sessionPorts = taskSessionPortsFor({ ...options, runtimeAdapters, taskSessionPorts });
     this.db.exec(SCHEMA);
     for (const [table, column, type] of COLUMNS) {
       if (this.db.prepare(`PRAGMA table_info(${table})`).all().some((row) => row.name === column)) continue;
@@ -482,14 +487,13 @@ export class TaskManager {
     return Number.isFinite(this.config.taskDormantDays) ? this.config.taskDormantDays : DORMANT_DAYS;
   }
 
-  // The session a task can resume: the DSH ledger row when it exists (even an
-  // empty one, after a failed turn), otherwise the row's projection.
+  // The session a task can resume: the authoritative ledger row when the
+  // runtime's session authority port recorded one (even an empty row, after a
+  // failed turn), otherwise the row's projection.
   sessionOf(task) {
     if (!task) return null;
-    if (task.runtime === 'dsh' && this.sessionBook) {
-      const record = this.sessionBook.taskSession(task.id);
-      if (record) return record.sessionId ?? null;
-    }
+    const record = this.sessionPorts.get(task.runtime)?.sessionOf?.(task);
+    if (record) return record.sessionId ?? null;
     return task.native_session ?? null;
   }
 
@@ -1023,12 +1027,14 @@ export class TaskManager {
   // task's directory stays where it is. Called inside a transaction.
   handOver(task, to, { reason, detail = '' }) {
     const from = task.runtime;
+    const fromPort = this.sessionPorts.get(from);
     // What task_create asked for stays with the task, applied where it can be.
     const settings = this.settingsFor(to, task);
     if (task.turns > 0) {
-      // The ledger is authoritative for a dsh task; the projection can still be
-      // empty after a crash between its publish and settleInputs.
-      const ledgerSession = from === 'dsh' ? this.sessionBook?.taskSession?.(task.id)?.sessionId ?? null : null;
+      // A session authority port is authoritative for its runtime; the
+      // projection can still be empty after a crash between its publish and
+      // settleInputs.
+      const ledgerSession = fromPort?.sessionOf?.(task)?.sessionId ?? null;
       const session = ledgerSession ?? task.last_session ?? task.native_session ?? null;
       let transcript = null;
       try { transcript = session ? this.executor.transcriptFile?.(from, task.id, session) ?? null : null; } catch { transcript = null; }
@@ -1038,9 +1044,9 @@ export class TaskManager {
         task.id, task.round ?? 1, task.turns, from, task.model ?? this.runtimes?.modelFor?.(from)?.model ?? null, session, transcript, to, settings.model, reason,
         clip(detail, 600), this.now());
     }
-    // A dsh session retired by the move must not be resumed if the task comes
-    // back to dsh later; the handover row above keeps it for the brief.
-    if (from === 'dsh') this.sessionBook?.forgetTask?.(task.id);
+    // A session retired by the move must not be resumed if the task comes back
+    // to its old runtime later; the handover row above keeps it for the brief.
+    fromPort?.forgetTask?.(task);
     this.db.prepare('UPDATE tasks SET runtime = ?, model = ?, effort = ?, native_session = NULL, last_session = NULL, updated_at_ms = ? WHERE id = ?')
       .run(to, settings.model, settings.effort, this.now(), task.id);
     this.recordActivity('task.runtime_switched', {
@@ -1251,19 +1257,20 @@ export class TaskManager {
       }
       this.db.prepare('DELETE FROM task_input_claims WHERE task_id = ?').run(task.id);
       // Only a successful turn is a checkpoint we can resume. After an
-      // interrupted/failed turn, reconstruct from our ledger in a new session.
-      const ledgerRecord = task.runtime === 'dsh' && this.sessionBook
-        ? this.sessionBook.taskSession(task.id)
-        : null;
-      const ledgerSession = ledgerRecord?.sessionId ?? null;
-      const session = result.error ? null
-        : (task.runtime === 'dsh' && this.sessionBook
-          ? (ledgerRecord ? ledgerSession : result.nativeSession ?? null)
+      // interrupted/failed turn, reconstruct the session from the task record
+      // in a new one; a runtime's session authority port owns what its
+      // authoritative ledger records for this turn.
+      const port = this.sessionPorts.get(task.runtime);
+      const settled = port?.settle?.({ task, result }) ?? null;
+      const session = settled
+        ? settled.session
+        : (result.error ? null
           : result.nativeSession ?? (['codex', 'agy'].includes(task.runtime) ? null : task.session_id));
       // The session this turn ran in, failed or not: a handover points to it.
-      const ran = result.nativeSession
-        ?? (task.runtime === 'dsh' ? ledgerSession ?? task.native_session : null)
-        ?? (['codex', 'traex', 'agy'].includes(task.runtime) ? task.native_session : task.session_id);
+      const ran = settled
+        ? settled.ran
+        : (result.nativeSession
+          ?? (['codex', 'traex', 'agy'].includes(task.runtime) ? task.native_session : task.session_id));
       this.db.prepare('UPDATE tasks SET native_session = ?, last_session = COALESCE(?, last_session) WHERE id = ?')
         .run(session, ran ?? null, task.id);
       // A completed turn on the runtime a task moved to: the new session has
@@ -1338,9 +1345,10 @@ export class TaskManager {
     const round = (task.round ?? 1) > 1 ? this.roundOf(task) : null;
     // The first turn of a round that reopened the task.
     const opening = Boolean(round) && task.turns + 1 === round.first_turn;
-    // For a DSH task the ledger, not the task row's projection, says whether a
-    // session can be resumed; a crash between the two writes must not tell the
-    // worker its session is gone when the book will resume it.
+    // A runtime with a session authority port decides from its own ledger
+    // whether a session can be resumed, not the task row's projection; a crash
+    // between the two writes must not tell the worker its session is gone when
+    // the ledger will resume it.
     const recovery = task.turns > 0 && !this.sessionOf(task);
     const lost = opening && recovery && ['deleted', 'large'].includes(round.session_state);
     // A task that moved to another runtime starts there from the handover,

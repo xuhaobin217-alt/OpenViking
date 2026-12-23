@@ -58,9 +58,9 @@ export class JsonRpcPeer {
     logger = null,
     idPrefix = 'rpc',
     framing = 'ndjson',
-    // The write seam takes the frame's value, not its text (the DSH driver's
-    // peer over a shared client): `_send` then skips encoding the text that
-    // nothing would read. A trace still gets the JSON it records.
+    // The write seam takes the frame's value, not its text (a shared-client
+    // driver's peer): `_send` then skips encoding the text that nothing would
+    // read. A trace still gets the JSON it records.
     structuredWrite = false,
     maxFrameBytes = DEFAULT_MAX_FRAME_BYTES,
     defaultTimeoutMs = DEFAULT_TIMEOUT_MS,
@@ -108,8 +108,8 @@ export class JsonRpcPeer {
 
   _send(frame, kind, timeoutMs) {
     // The value is handed alongside the text: a transport that reissues frames
-    // to a runtime we already own (the DSH lease) can use it instead of parsing
-    // the text back; one that writes to a child process ignores it.
+    // to a runtime we already own (a shared-client lease) can use it instead of
+    // parsing the text back; one that writes to a child process ignores it.
     const enveloped = this.envelope({ jsonrpc: '2.0', ...frame }, kind);
     if (this.structuredWrite) {
       // No text is produced: the seam carries the value. A trace still gets the
@@ -303,7 +303,7 @@ export class JsonRpcPeer {
   //
   // The value is trusted to be already bounded: its producer is the shared
   // client's peer, which parsed it out of a line it bounded against the same
-  // `maxFrameBytes` (both peers use DSH_FRAME_LIMIT_BYTES). Re-encoding the
+  // `maxFrameBytes` (both peers use the shared frame-limit constant). Re-encoding the
   // value here just to measure it would add back the O(bytes) encode this seam
   // exists to remove. `read()` still enforces the bound on bytes it receives.
   accept(message) {

@@ -170,8 +170,8 @@ function outcomeOf(items, error = null, { truncated = false, inboundSeqs = null 
  *
  * A driver never touches the process: it is given `attach({write, trace, transport})`, `receive` and
  * `detach`, and the engine puts those on a `RuntimeTransport` (contract.mjs). One that owns a
- * child process (every CLI but DSH) gets `RuntimeProcessTransport`, the default; DSH, which runs
- * each session as a lease on one shared native client, is given one over its lease.
+ * child process gets `RuntimeProcessTransport`, the default; a runtime that runs each session
+ * as a lease on one shared native client is given one over its lease.
  */
 
 // The agent runtime contract (contract.mjs) over one CLI driver: everything
@@ -242,7 +242,7 @@ export class SessionRuntime {
     this.runtime = this.definition.id;
     this.trace = frameTrace(config.runtimeTraceFile, this.runtime, logger, () => this.ledger.authorityToken);
     // The transport a driver runs in: a child process of its own by default.
-    // A caller that shares one native client (DSH) passes one over a lease.
+    // A caller that shares one native client passes one over a lease.
     this.createTransport = options.createTransport ?? (() => new RuntimeProcessTransport({
       ...this.processOptions,
       runtime: this.runtime,
@@ -430,8 +430,8 @@ export class SessionRuntime {
       this.driver.receive(chunk, frame);
     };
     transport.onExit = (exit) => this._processExited(exit);
-    // A driver that routes already-parsed frames (the DSH driver over a shared
-    // client) opens the structured seam in both directions: the transport
+    // A driver that routes already-parsed frames (a shared-client driver) opens
+    // the structured seam in both directions: the transport
     // hands values to `receive` instead of text, and the driver's peer hands
     // its frames to `write` instead of encoding them for nothing.
     const structured = this.driver.structuredFrames === true;

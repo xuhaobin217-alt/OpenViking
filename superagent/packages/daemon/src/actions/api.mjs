@@ -96,11 +96,11 @@ export async function stopActionApi(server) {
 
 // How an MCP-capable runtime launches the adapter for this daemon's tools.
 //
-// No `--readonly` here: every runtime gets the full surface, and so does a DSH
-// subagent, which shares its parent's mount. The adapter's read-only mode exists
+// No `--readonly` here: every runtime gets the full surface, and so does a
+// subagent sharing its parent's mount. The adapter's read-only mode exists
 // (`actions/mcp.mjs`) but is unreachable until a runtime can mount a second,
-// narrower server for a subagent -- DSH cannot, so adding the flag for the whole
-// process would only take `send_message` away from the parent as well.
+// narrower server for a subagent -- one that cannot already mount the whole
+// process with it would lose `send_message` for the parent as well.
 export function agentToolServer(config, authority) {
   return {
     command: process.execPath,
@@ -115,7 +115,7 @@ export function agentToolServer(config, authority) {
 // The budget belongs to the tool surface, not to a runtime: `service.tools()`
 // stamps it on every tool it publishes (`timeoutMs`), so a host that can enforce
 // a per-tool deadline relays that field instead of keeping a number of its own
-// (dsh-plugin/index.mjs). A runtime whose CLI takes one number for the whole
+// (the sessions plugin's index). A runtime whose CLI takes one number for the whole
 // server converts this one (runtime/drivers/app-server.mjs, pi.mjs,
 // opencode.mjs), so every runtime is asking the same source.
 //

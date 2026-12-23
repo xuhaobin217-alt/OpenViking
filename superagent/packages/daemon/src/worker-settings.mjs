@@ -61,8 +61,8 @@ export function classifyWorkerFailure(error, meta = null) {
 }
 
 // A CLI refusing the effort level it was given: Codex relays the API's
-// `unsupported_value` on `reasoning.effort`, DSH says it does not support the
-// reasoning effort.
+// `unsupported_value` on `reasoning.effort`, another runtime says it does not
+// support the reasoning effort.
 const EFFORT_REFUSED = /(?:unsupported|not supported|does not support|invalid)[^\n]{0,300}(?:reasoning[._ ]?effort|thinking[._ ]level)|(?:reasoning[._ ]?effort|thinking[._ ]level)[^\n]{0,300}(?:unsupported|not supported|invalid)/i;
 
 // What a failed worker turn's CLI refused of the model and effort it was

@@ -11,6 +11,9 @@ import { writeFileAtomic } from './atomic-write.mjs';
 import { codingShell } from './platform/index.mjs';
 import { preparePrivateDirectory } from './private-temp.mjs';
 import { ROUTER_SHELL_LIMIT_S } from './router-tool-budget.mjs';
+import { routerShellRefusal } from './dsh-plugin/shell-guard.mjs';
+
+export { routerShellRefusal };
 import {
   DSH_BRIDGE_PATH, DSH_DISABLED_HOST_ROWS, DSH_MODULES_SERVICE, DSH_OVERLAY_FILENAME,
   DSH_PRESET_IDS, DSH_SESSION_SERVICE, DSH_SESSIONS_PATH, DSH_SESSIONS_ROW_ID,
@@ -26,12 +29,6 @@ export {
 
 export const DSH_DEFAULT_PRESET_ID = DSH_PRESET_IDS.worker;
 
-// The five preset declarations the sdk-preset profile ships (SPEC §5.4 item 4).
-export const DSH_OFFICIAL_PRESETS = Object.freeze(['standard', 'chat', 'ptc', 'minimal', 'cordis']);
-
-// Declaration order inside the registry; neither role is the other's predecessor.
-const PRESET_ORDER = Object.freeze({ router: 90, worker: 91 });
-
 // The native tools one OVSA agent may see (SPEC §5.5); both roles share it.
 export function dshToolSurface(shell = codingShell) {
   return [
@@ -44,13 +41,11 @@ export function dshToolSurface(shell = codingShell) {
 
 export const DSH_TOOL_SURFACE = Object.freeze(dshToolSurface());
 
-// The router's own shell may not sleep or wait: waiting is what a task is for.
-const ROUTER_SLEEP = /(^|[\s;&|(`])(?:sleep|Start-Sleep|Wait-(?:Event|Process|Job|Debugger))\b/i;
+// The five preset declarations the sdk-preset profile ships (SPEC §5.4 item 4).
+export const DSH_OFFICIAL_PRESETS = Object.freeze(['standard', 'chat', 'ptc', 'minimal', 'cordis']);
 
-export function routerShellRefusal(command) {
-  if (typeof command !== 'string' || !ROUTER_SLEEP.test(command)) return undefined;
-  return 'Your own shell may not sleep or wait; hand work that waits to a task (task_create).';
-}
+// Declaration order inside the registry; neither role is the other's predecessor.
+const PRESET_ORDER = Object.freeze({ router: 90, worker: 91 });
 
 function row(id, config) {
   return { id, name: `@deepseek-ai/dsh-${id}`, ...(config ? { config } : {}) };

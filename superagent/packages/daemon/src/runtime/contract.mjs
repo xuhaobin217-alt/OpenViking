@@ -71,8 +71,8 @@ export const RUNTIME_PROPERTIES = Object.freeze({
 // it, writes frames to it, lets it go, and hears from it, and nothing else. A
 // CLI that owns one child process implements it over that process
 // (`RuntimeProcessTransport`, engine.mjs); a CLI that runs every session as a
-// lease on one shared native client (DSH) implements it over the lease. The
-// engine never tells which it has.
+// lease on one shared native client implements it over the lease. The engine
+// never tells which it has.
 //
 // `onStdout` and `onExit` are assigned before `start`:
 //   start(launch, handshake)  `launch(dir)` returns `{command, args, env}` and
@@ -163,6 +163,7 @@ export const RUNTIME_METHODS = Object.freeze([
 // The unit tests that hold these invariants, and what moved to the Core, are named with the
 // prefix `[contract]` and have no integration test beside them: test/runtime-engine.test.mjs
 // (settling), test/agent-runtime.test.mjs (/new, loop reset, /runtime switch, notices, whenIdle),
-// the interrupt tests of codex, claude, pi and dsh-turn. Find them with
+// the interrupt tests of codex, claude, pi and the shared-client turn runner;
+// find them with
 // `node --test --test-name-pattern='\[contract\]' test/*.test.mjs`.
 export const RUNTIME_EVENTS = Object.freeze(['onTurnSucceeded', 'onTurnFailed', 'onTurnAbandoned', 'onAvailable']);

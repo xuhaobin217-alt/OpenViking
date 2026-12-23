@@ -15,6 +15,7 @@ import {
   DSH_DEFAULT_MODEL, DSH_PROFILE, dshLaunchArgs, parseDshModel, sanitizeDshEnv,
 } from './dsh-runtime.mjs';
 import { DshSessionBook } from './dsh-session-book.mjs';
+import { DshWorkerPool, dshWorkerConcurrency } from './dsh-worker.mjs';
 import { ensureDshSettingsApi } from './dsh-settings-api.mjs';
 import { migrateDshSettings } from './dsh-settings-migrate.mjs';
 import { safeError } from './logger.mjs';
@@ -37,6 +38,57 @@ export function dshRuntimeFactoryOptions({ definition, backendOptions, runtimeCo
     );
   }
   return options;
+}
+
+// The task session authority port: the DSH ledger row is authoritative for a
+// DSH task (even an empty row, after a failed turn), while the task row's
+// native_session stays a projection read by cards and handover.
+export function dshTaskSessionPort(sessionBook) {
+  return Object.freeze({
+    sessionOf(task) {
+      return sessionBook?.taskSession?.(task.id) ?? null;
+    },
+    forgetTask(task) {
+      sessionBook?.forgetTask?.(task.id);
+    },
+    settle({ task, result }) {
+      const record = sessionBook?.taskSession?.(task.id) ?? null;
+      const ledgerSession = record?.sessionId ?? null;
+      return {
+        session: result.error ? null : (record ? ledgerSession : result.nativeSession ?? null),
+        ran: result.nativeSession ?? ledgerSession ?? task.native_session ?? task.session_id,
+      };
+    },
+  });
+}
+
+// The generic worker-runtime adapter over the shared client's lease pool: one
+// turn is a lease on the daemon's DSH process (never a CLI process per turn),
+// the ledger names the session to resume, and a changed fixed policy clears
+// the ledger row under a fresh owner claim.
+export function dshWorkerAdapter(options = {}, { config = {}, logger = null } = {}) {
+  const client = options.dshClient ?? null;
+  const sessionBook = options.sessionBook ?? null;
+  const limit = dshWorkerConcurrency(config);
+  const pool = client
+    ? new DshWorkerPool({
+      client, config, limit, logger, book: sessionBook,
+      ensureClient: typeof options.ensureClient === 'function' ? options.ensureClient : null,
+    })
+    : null;
+  return {
+    runtime: 'dsh',
+    pool,
+    limit,
+    sessionOf(task) { return sessionBook?.taskSession?.(task.id) ?? null; },
+    resetSession(task) { sessionBook?.resetTask?.(task.id); },
+    sessionState() { return 'kept'; },
+    startTurn(context) {
+      if (!pool) throw new Error('a dsh task requires the daemon DSH client');
+      return pool.start(context);
+    },
+    async close() { await pool?.close(); },
+  };
 }
 
 // Attach the DSH host to one daemon instance. Compatibility accessors are
@@ -191,7 +243,7 @@ export function attachDshRuntime(daemon) {
   }
 
   function taskOptions() {
-    return { sessionBook: state.sessions };
+    return { taskSessionPorts: { dsh: dshTaskSessionPort(state.sessions) } };
   }
 
   const define = (name, read, write) => Object.defineProperty(daemon, name, {
@@ -217,4 +269,6 @@ export const dshRuntimeAdapter = Object.freeze({
   driver: createDshDriver,
   factoryOptions: dshRuntimeFactoryOptions,
   attachHost: attachDshRuntime,
+  taskSessionPort: (options) => (options?.sessionBook ? dshTaskSessionPort(options.sessionBook) : null),
+  workerAdapter: dshWorkerAdapter,
 });

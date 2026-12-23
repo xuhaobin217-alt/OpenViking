@@ -7,8 +7,8 @@ import { sanitizeAgentChildEnv } from './process-utils.mjs';
 import { turnFailure } from './runtime-input.mjs';
 
 // What the daemon's Codex and TraeX drivers, a worker's one-shot `codex exec`
-// and the DSH turn reader all need to know about the Codex app-server, kept
-// apart from the driver so that they do not load it.
+// and the shared-client turn reader all need to know about the Codex
+// app-server, kept apart from the driver so that they do not load it.
 
 export function sanitizeCodexEnv(environment, profile = '', actions = null, config = {}) {
   const env = sanitizeAgentChildEnv(environment, {

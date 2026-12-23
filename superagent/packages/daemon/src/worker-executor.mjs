@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: AGPL-3.0
 
 import fs from 'node:fs';
-import { DshWorkerPool, dshWorkerConcurrency } from './dsh-worker.mjs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn as nodeSpawn, spawnDetached } from './platform/index.mjs';
@@ -22,6 +21,7 @@ import { claudeIsolationSettings, codexConfigFile, codexIsolationArgs, piIsolati
 import { safeError } from './logger.mjs';
 import { isEventLoss } from './notices.mjs';
 import { RUNTIME_CATALOG, RUNTIME_IDS, classifyModelError } from './runtime-catalog.mjs';
+import { workerRuntimeAdaptersFor } from './runtime-adapter-wiring.mjs';
 import { turnFailure } from './runtime-input.mjs';
 import { TASK_INPUT_EVENTS, taskInputHookCommand } from './task-input-hook.mjs';
 
@@ -61,8 +61,8 @@ function tail(text, chars = 1_500) {
 // A failed turn the scheduler should retry on the same runtime. An event-stream
 // gap embeds raw seq numbers that can match the transient status regex
 // (429/5xx), and its structured loss marker wins even when the connection also
-// dropped: gap data may follow tool side effects DSH already performed, so it
-// is never retried automatically.
+// dropped: gap data may follow tool side effects the runtime already
+// performed, so it is never retried automatically.
 function isTransient(error, failure, connectionLost, stopped, meta = null) {
   if (isEventLoss(error, meta)) return false;
   return Boolean(!stopped && error && (connectionLost || TRANSIENT.test(error) || classifyModelError(failure).retryable));
@@ -177,9 +177,11 @@ function agyRuleParts(policy) {
 
 // Where a runtime keeps one of a task's sessions, if it is still there.
 export function sessionFile(config, env, runtime, taskId, sessionId) {
+  // A runtime driven through a registered adapter owns its own persistence
+  // layout; it has no CLI transcript file to hand to another worker.
+  if (!Object.hasOwn(RUNTIMES, runtime)) return null;
   const home = (key, fallback, ...rest) => path.join(env[key] || path.join(env.HOME || os.homedir(), fallback), ...rest);
   switch (runtime) {
-    case 'dsh': return null; // SDK persistence is not a Pi JSONL file.
     case 'claude': return projectSessionFile(home('CLAUDE_CONFIG_DIR', '.claude', 'projects'), sessionId);
     case 'codex': return codexSessionFile(env, sessionId);
     case 'traex': return traexSessionFile(env, sessionId);
@@ -280,9 +282,6 @@ function appServerExec({ runtime, bin, configFile, sanitizeEnv, shellTimeoutS = 
 
 // Each runtime: how to build one turn's command, and how to read its result.
 const RUNTIMES = {
-  // A DSH task runs as a lease on the daemon's shared client (dshPool);
-  // one turn never spawns a DSH process of its own.
-  dsh: { command: () => { throw new Error('a dsh task requires the daemon DSH client'); } },
   pi: {
     async command({ config, task, prompt, authority, model, effort, policyFile, fork }) {
       const env = sanitizePiEnv(process.env, config.profile, agentToolEnv(config, authority), config);
@@ -449,26 +448,22 @@ export class WorkerExecutor {
   // settings(): the router's { runtime, model, effort }, followed by a task
   // without a model of its own; preferences(task): the turn's policy context;
   // skills: agents[].ovSkillRecall lookups pushed with a turn's brief;
-  // onAgentSession/onAgentUsage: instance usage reporting for a CLI worker;
-  // dshClient: the shared DSH client a DSH turn leases (SPEC §5.3);
-  // ensureClient: starts that shared client before a worker turn when the
-  // instance did not boot on DSH.
-  constructor({
-    config, logger = null, settings = () => ({}), spawn = nodeSpawn, preferences = null,
-    skills = null, onAgentSession = null, onAgentUsage = null, dshClient = null, sessionBook = null,
-    ensureClient = null,
-  }) {
-    Object.assign(this, { config, logger, settings, spawn, preferences, skills, onAgentSession, onAgentUsage, sessionBook });
-    this.dshWorkerLimit = dshWorkerConcurrency(config);
-    this.dshPool = dshClient
-      ? new DshWorkerPool({ client: dshClient, config, limit: this.dshWorkerLimit, logger, book: sessionBook, ensureClient })
-      : null;
+  // onAgentSession/onAgentUsage: instance usage reporting for a CLI worker.
+  // Runtime adapters are resolved from the constructor options (`workerAdapters`
+  // / `runtimeAdapters` registrations, or the adapter's own options seam).
+  constructor(options = {}) {
+    const {
+      config, logger = null, settings = () => ({}), spawn = nodeSpawn, preferences = null,
+      skills = null, onAgentSession = null, onAgentUsage = null,
+    } = options;
+    Object.assign(this, { config, logger, settings, spawn, preferences, skills, onAgentSession, onAgentUsage });
+    this.runtimeAdapters = workerRuntimeAdaptersFor(options, { config, logger, executor: this });
   }
 
-  // Stop the shared-client sessions a worker kept: the leases are sealed, so
-  // later turns of those tasks restore their sessions on a fresh client.
+  // Stop what the registered runtime adapters keep alive for workers (a
+  // shared-client pool seals its sessions so later turns restore them).
   async close() {
-    await this.dshPool?.close();
+    for (const adapter of this.runtimeAdapters.values()) await adapter.close?.();
   }
 
   // Read for every turn, so a preference changed while the task works counts
@@ -500,8 +495,11 @@ export class WorkerExecutor {
   // 'deleted' or 'large'. Each CLI keeps its own sessions and cleans them up.
   sessionState(task, { maxBytes = FORK_MAX_BYTES } = {}) {
     if (!task.native_session || !WORKER_RUNTIMES.includes(task.runtime)) return 'kept';
-    // DSH owns its persistence layout; session/resume is the existence check.
-    if (task.runtime === 'dsh') return 'kept';
+    // A runtime adapter that owns its persistence is authoritative for the
+    // session's state; a CLI runtime keeps its own session files and cleans
+    // them up.
+    const adapterState = this.runtimeAdapters.get(task.runtime)?.sessionState?.(task, { maxBytes });
+    if (adapterState !== undefined) return adapterState;
     const file = sessionFile(this.config, process.env, task.runtime, task.id, task.native_session);
     if (!file) return 'deleted';
     try { return fs.statSync(file).size > maxBytes ? 'large' : 'kept'; } catch { return 'deleted'; }
@@ -517,8 +515,9 @@ export class WorkerExecutor {
   }
 
   start({ task, prompt, skillQuery = '', authority, fork = null, onSession = null }) {
+    const adapter = this.runtimeAdapters.get(task.runtime) ?? null;
     const definition = RUNTIMES[task.runtime];
-    if (!definition) throw new Error(`workers do not run on ${task.runtime}; they need ${WORKER_RUNTIMES.join(', ')}`);
+    if (!definition && !adapter) throw new Error(`workers do not run on ${task.runtime}; they need ${WORKER_RUNTIMES.join(', ')}`);
     let child = null;
     let stopped = false;
     let stopTurn = null;
@@ -544,15 +543,16 @@ export class WorkerExecutor {
       };
       // Native resume keeps the original developer/system prompt. Rebuild from
       // the task ledger rather than silently resume a different or legacy policy.
-      // The ledger is authoritative for a dsh task: after the crash window
-      // between its publish and settleInputs the projection is still empty.
-      const ledgerRecord = task.runtime === 'dsh' ? this.sessionBook?.taskSession?.(task.id) ?? null : null;
+      // A runtime adapter's session authority port is authoritative: after the
+      // crash window between its publish and settleInputs the task projection
+      // can still be empty.
+      const ledgerRecord = adapter?.sessionOf?.(task) ?? null;
       const resumeSession = ledgerRecord ? ledgerRecord.sessionId ?? null : task.native_session ?? null;
       if (resumeSession && cachedPolicy(task.id) !== policy) {
-        // The ledger, not the task projection, is authoritative for a DSH
-        // task: clear it under a fresh owner claim too, or every retry keeps
-        // resuming the session the changed policy refuses and never opens one.
-        if (task.runtime === 'dsh') this.sessionBook?.resetTask?.(task.id);
+        // The ledger, not the task projection, is authoritative: clear it under
+        // a fresh owner claim too, or every retry keeps resuming the session
+        // the changed policy refuses and never opens one.
+        adapter?.resetSession?.(task);
         return { text: '', error: 'The fixed Worker policy changed; rebuild this session from the task record.', sessionLost: true, policyChanged: true };
       }
       // A followed task is still useful through its brief and artifacts when
@@ -579,13 +579,14 @@ export class WorkerExecutor {
         this.onAgentSession?.(task.runtime, sessionId);
         try { onSession?.(sessionId); } catch { /* best-effort live visibility */ }
       };
-      // A DSH turn is a lease on the instance's one process, not a CLI run:
-      // the pool keeps each task's session and, when configured, caps how many
-      // run at once; the scheduler's slots remain the concurrency gate.
-      if (task.runtime === 'dsh' && this.dshPool) {
-        const turn = this.dshPool.start({ task, prompt: turnPrompt, authority, policy, model, effort, onSession: notifySession });
-        stopTurn = () => turn.stop();
-        if (stopped) { turn.stop(); return { text: '', error: 'stopped' }; }
+      // A runtime adapter turn runs over its registered transport/session pool
+      // instead of spawning a CLI process: the adapter keeps each task's session
+      // and may cap how many run at once; the scheduler's slots remain the
+      // concurrency gate.
+      if (adapter) {
+        const turn = adapter.startTurn({ task, prompt: turnPrompt, authority, policy, model, effort, onSession: notifySession });
+        stopTurn = () => turn.stop?.();
+        if (stopped) { turn.stop?.(); return { text: '', error: 'stopped' }; }
         const result = await turn.done;
         return { ...result, transient: isTransient(result.error, result.failure, result.connectionLost, stopped, result) };
       }
