@@ -84,37 +84,120 @@ function toolResult(payload) {
   };
 }
 
+// The reducer is a strict OVSA payload boundary. The wire translator already
+// validates DSH's native shapes; a malformed or unknown OVSA event here means a
+// bridge/plugin drift or a broken wire, and must fail the turn as a loss rather
+// than being silently ignored/coerced. Each validator only enforces the schema
+// fields the reducer reads; extra top-level fields are ignored for forward
+// compatibility.
+function plainObject(value, label) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error(`OVSA ${label} must be an object`);
+  }
+  return value;
+}
+
+function requiredString(value, label) {
+  if (typeof value !== 'string' || value === '') throw new Error(`OVSA ${label} must be a non-empty string`);
+  return value;
+}
+
+function optionalString(value, label) {
+  if (value !== undefined && typeof value !== 'string') throw new Error(`OVSA ${label} must be a string`);
+  return value;
+}
+
+function optionalFinite(value, label) {
+  if (value !== undefined && !Number.isFinite(value)) throw new Error(`OVSA ${label} must be a finite number`);
+  return value;
+}
+
+const ASSISTANT_USAGE_FIELDS = Object.freeze([
+  'inputTokens', 'cacheReadTokens', 'cacheWriteTokens', 'outputTokens', 'reasoningTokens',
+]);
+
+function assistantPayload(payload) {
+  const data = plainObject(payload, 'assistant/message payload');
+  if (typeof data.text !== 'string') throw new Error('OVSA assistant/message payload.text must be a string');
+  // The translator always emits reasoning ('' when none); a hand-built OVSA
+  // producer may omit it, which means no reasoning rather than a malformed event.
+  if (data.reasoning !== undefined && typeof data.reasoning !== 'string') {
+    throw new Error('OVSA assistant/message payload.reasoning must be a string');
+  }
+  if (data.usage !== undefined) {
+    const usage = plainObject(data.usage, 'assistant/message payload.usage');
+    for (const field of ASSISTANT_USAGE_FIELDS) optionalFinite(usage[field], `assistant/message payload.usage.${field}`);
+  }
+  return data;
+}
+
+function toolCallPayload(payload) {
+  const data = plainObject(payload, 'tool/call payload');
+  requiredString(data.id, 'tool/call payload.id');
+  requiredString(data.name, 'tool/call payload.name');
+  if (!Object.hasOwn(data, 'input')) throw new Error('OVSA tool/call payload.input is required');
+  return data;
+}
+
+function toolResultPayload(payload) {
+  const data = plainObject(payload, 'tool/result payload');
+  requiredString(data.id, 'tool/result payload.id');
+  if (typeof data.failed !== 'boolean') throw new Error('OVSA tool/result payload.failed must be a boolean');
+  if (typeof data.output !== 'string') throw new Error('OVSA tool/result payload.output must be a string');
+  return data;
+}
+
+function turnEndPayload(payload) {
+  const data = plainObject(payload, 'turn/end payload');
+  const reason = plainObject(data.reason, 'turn/end payload.reason');
+  requiredString(reason.kind, 'turn/end payload.reason.kind');
+  if (reason.kind === 'error') {
+    const detail = plainObject(reason.error, 'turn/end payload.reason.error');
+    optionalString(detail.message, 'turn/end payload.reason.error.message');
+    optionalString(detail.code, 'turn/end payload.reason.error.code');
+    optionalFinite(detail.status, 'turn/end payload.reason.error.status');
+  }
+  return { data, reason };
+}
+
 export function applyDshTurnEvent(turn, params) {
   const { type, payload } = dshSessionEvent(params);
+  if (typeof type !== 'string' || type === '') throw new Error('OVSA event type must be a non-empty string');
   if (type === 'assistant/message') {
+    const data = assistantPayload(payload);
     const blockEffects = [];
-    const text = typeof payload.text === 'string' ? payload.text : '';
-    const reasoning = typeof payload.reasoning === 'string' ? payload.reasoning : '';
+    const text = data.text;
+    const reasoning = data.reasoning ?? '';
     // OVSA normalizes text and reasoning into two fields; keep the established
-    // effect order (reasoning, then text, then the paired usage total).
+    // effect order (reasoning, then text, then the paired usage total). Text is
+    // accumulated across assistant messages like reasoning: a turn with tool
+    // rounds often has more than one assistant message, and the earlier text is
+    // part of the answer, never overwritten by the later one.
     if (reasoning) {
       blockEffects.push({ type: 'reasoning', text: reasoning });
       turn.reasoning = turn.reasoning ? `${turn.reasoning}\n${reasoning}` : reasoning;
     }
     if (text) {
-      turn.text = text;
+      turn.text = turn.text ? `${turn.text}\n${text}` : text;
       blockEffects.push({ type: 'text', text });
     }
-    if (payload.usage && typeof payload.usage === 'object') {
-      addDshUsage(turn.usage, payload.usage);
+    if (data.usage && typeof data.usage === 'object') {
+      addDshUsage(turn.usage, data.usage);
       blockEffects.push({ type: 'usage', usage: { ...turn.usage } });
     }
     return blockEffects;
   }
   if (type === 'user/message') {
-    turn.seen.add(payload.id);
-    return [{ type: 'user-message', id: payload.id }];
+    const data = plainObject(payload, 'user/message payload');
+    requiredString(data.id, 'user/message payload.id');
+    turn.seen.add(data.id);
+    return [{ type: 'user-message', id: data.id }];
   }
-  if (type === 'tool/call') return [toolCall(payload)];
-  if (type === 'tool/result') return [toolResult(payload)];
+  if (type === 'tool/call') return [toolCall(toolCallPayload(payload))];
+  if (type === 'tool/result') return [toolResult(toolResultPayload(payload))];
   if (type === 'turn/end') {
-    const reason = payload.reason ?? null;
-    if (reason?.kind === 'forked') {
+    const { reason } = turnEndPayload(payload);
+    if (reason.kind === 'forked') {
       turn.forked += 1;
       return [{ type: 'forked', reason }];
     }
@@ -124,11 +207,13 @@ export function applyDshTurnEvent(turn, params) {
   if (type === 'error') {
     // Reserved OVSA type; the current plugin does not produce it, but the
     // reducer keeps the missing-terminal fallback for an explicit stream error.
-    turn.streamError = typeof payload.message === 'string' && payload.message
-      ? payload.message : 'dsh failed';
+    const data = plainObject(payload, 'error payload');
+    optionalString(data.message, 'error payload.message');
+    turn.streamError = typeof data.message === 'string' && data.message
+      ? data.message : 'dsh failed';
     return [{ type: 'error', message: turn.streamError }];
   }
-  return [];
+  throw new Error(`unknown OVSA event type: ${type}`);
 }
 
 export function markDshEntryObserved(turn, entry) {

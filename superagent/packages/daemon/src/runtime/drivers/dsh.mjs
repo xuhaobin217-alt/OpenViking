@@ -23,14 +23,21 @@ import {
 import {
   DSH_OVSA_NOTIFICATIONS, dshEventsLostError,
 } from '../../dsh-event-stream.mjs';
+import { eventLossFields } from '../../notices.mjs';
 import { JsonRpcPeer } from '../jsonrpc-peer.mjs';
 
 const live = (link, current) => link === current && !current.peer.closed;
 
 // The per-lease continuity tracker hangs off the SessionLease the transport
-// opened; the engine hands the transport to the driver at attach time. A test
-// driver with no transport simply has no tracker (no events are lost).
-const streamOf = attached => attached.transport?.lease?.eventStream ?? null;
+// opened; the engine hands the transport to the driver at attach time. Missing
+// tracker is a wiring failure, never "no events can be lost": fail closed.
+const streamOf = (attached) => {
+  const stream = attached.transport?.lease?.eventStream;
+  if (!stream) throw new Error('dsh lease transport has no event stream tracker');
+  return stream;
+};
+
+const FRAME_TOO_LARGE_CODE = DSH_ERROR_CODES.frameTooLarge ?? DSH_ERROR_CODES.FRAME_TOO_LARGE ?? 'FRAME_TOO_LARGE';
 
 /**
  * The one `RuntimeTransport` for DSH sessions (SPEC §5.3): a lease on the
@@ -165,6 +172,23 @@ export class DshLeaseTransport {
     await this._releaseLease();
   }
 
+  // Losses still on the lease tracker when a turn is torn down outside the
+  // normal settle path (engine stop/replace). The engine attaches these fields
+  // to its terminal error; the tracker is cleared so nobody reports twice.
+  takeEventLoss() {
+    const lost = this.lease?.eventStream?.takeEventsLost?.() ?? [];
+    if (lost.length === 0) return null;
+    const gapError = dshEventsLostError(lost);
+    if (!gapError) return null;
+    this.client.logger?.warn?.('dsh_turn_events_lost', {
+      sessionId: this.lease?.sessionId ?? null,
+      eventsLost: lost,
+      eventsLostRanges: gapError.eventsLostRanges,
+      ...(gapError.eventsOutOfOrder?.length ? { eventsOutOfOrder: gapError.eventsOutOfOrder } : {}),
+    });
+    return gapError;
+  }
+
   async _releaseLease() {
     const entry = this.entry;
     this.entry = null;
@@ -188,11 +212,29 @@ export class DshLeaseTransport {
     this.state = 'ended';
     this.unsubscribeLost?.();
     this.unsubscribeLost = null;
+    // Losses observed before a lost process took the lease are still turn data
+    // loss: fold them into the exit error so the engine reports them on TurnInfo
+    // even though settle() can no longer run on the dead link.
+    let finalError = error;
+    const lost = this.lease?.eventStream?.takeEventsLost?.() ?? [];
+    if (lost.length > 0) {
+      const gapError = dshEventsLostError(lost);
+      if (gapError) {
+        if (finalError instanceof Error) gapError.cause = finalError;
+        finalError = gapError;
+        this.client.logger?.warn?.('dsh_turn_events_lost', {
+          sessionId: this.lease?.sessionId ?? null,
+          eventsLost: lost,
+          eventsLostRanges: gapError.eventsLostRanges,
+          ...(gapError.eventsOutOfOrder?.length ? { eventsOutOfOrder: gapError.eventsOutOfOrder } : {}),
+        });
+      }
+    }
     // A lost process took the lease with it; the registry must not keep the
     // dead entry until the next transport happens to stop.
     this.book?.forget(this.entry);
     this.entry = null;
-    try { this.onExit({ code: null, signal: null, error: error ?? null }); } catch {}
+    try { this.onExit({ code: null, signal: null, error: finalError ?? null }); } catch {}
   }
 }
 
@@ -212,6 +254,27 @@ export function createDshDriver({ config, logger, host, timeouts, probe }) {
     entry.observed = true;
     if (entry.primary) turn.handle.acknowledged();
     else entry.handle.taken();
+  }
+
+  // Apply one OVSA event's effects to the attached turn. Throws on a malformed
+  // payload or a host callback failure; the caller records that seq as lost.
+  function applyEventEffects(turn, params) {
+    for (const effect of applyDshTurnEvent(turn.state, params)) {
+      if (effect.type === 'text') host.note(effect.text);
+      else if (effect.type === 'reasoning') host.thinking(effect.text);
+      // Per-message usage accumulates across the turn, and an omitted cache
+      // reading counts as zero for that step: declare the paired 'turn' totals.
+      else if (effect.type === 'usage') host.usage({ inputScope: 'turn', ...effect.usage });
+      else if (effect.type === 'tool-call') {
+        host.modelWorking(false);
+        host.toolCalled({ id: effect.id, name: effect.name, server: effect.server, input: effect.input });
+      } else if (effect.type === 'tool-result') {
+        host.toolEnded({ id: effect.id, failed: effect.failed, output: effect.output });
+        host.modelWorking(true);
+      } else if (effect.type === 'user-message') {
+        for (const entry of turn.entries) observed(turn, entry);
+      }
+    }
   }
 
   function onMessage(attached, frame) {
@@ -237,27 +300,14 @@ export function createDshDriver({ config, logger, host, timeouts, probe }) {
     }
     if (frame.method !== DSH_OVSA_NOTIFICATIONS.event || !turn) return;
     try {
-      for (const effect of applyDshTurnEvent(turn.state, frame.params)) {
-        if (effect.type === 'text') host.note(effect.text);
-        else if (effect.type === 'reasoning') host.thinking(effect.text);
-        // Per-message usage accumulates across the turn, and an omitted cache
-        // reading counts as zero for that step: declare the paired 'turn' totals.
-        else if (effect.type === 'usage') host.usage({ inputScope: 'turn', ...effect.usage });
-        else if (effect.type === 'tool-call') {
-          host.modelWorking(false);
-          host.toolCalled({ id: effect.id, name: effect.name, server: effect.server, input: effect.input });
-        } else if (effect.type === 'tool-result') {
-          host.toolEnded({ id: effect.id, failed: effect.failed, output: effect.output });
-          host.modelWorking(true);
-        } else if (effect.type === 'user-message') {
-          for (const entry of turn.entries) observed(turn, entry);
-        }
-      }
+      applyEventEffects(turn, frame.params);
+      // The reducer applied this event: it is no longer waiting for a consumer.
+      streamOf(attached).consumeEvent(frame.params?.seq);
     } catch (error) {
       // A listener exception on a valid event must not silently drop that
       // event's effects: mark its seq lost so the turn fails with a gap error,
       // and keep the connection alive for the rest of the stream.
-      streamOf(attached)?.recordProcessingFailure(frame.params?.seq);
+      streamOf(attached).recordProcessingFailure(frame.params?.seq);
       logger?.warn?.('dsh_turn_event_failed', { error: error?.message ?? String(error), seq: frame.params?.seq });
     }
   }
@@ -283,22 +333,45 @@ export function createDshDriver({ config, logger, host, timeouts, probe }) {
     // have arrived at any point during the turn. A plain gap is a turn-level
     // data-integrity failure, not a connection failure, so it never kills the
     // shared DSH process here.
-    const eventsLost = streamOf(attached)?.takeEventsLost() ?? [];
+    const stream = streamOf(attached);
+    // Events still buffered at the turn boundary were not consumed by the
+    // reducer while the turn was open: record them as losses rather than
+    // silently dropping them. (Events after the turn window closes are for the
+    // next turn and remain buffered.)
+    stream.failPendingEvents();
+    const eventsLost = stream.takeEventsLost();
+    const gapError = dshEventsLostError(eventsLost);
     if (eventsLost.length > 0) {
       // A cancelled turn is reported as cancelled by the engine, so the loss
       // must still be visible in the log even when the error text is replaced.
-      logger?.warn?.('dsh_turn_events_lost', { sessionId: attached.sessionId, eventsLost });
+      logger?.warn?.('dsh_turn_events_lost', {
+        sessionId: attached.sessionId, eventsLost,
+        eventsLostRanges: gapError.eventsLostRanges,
+        ...(gapError.eventsOutOfOrder?.length ? { eventsOutOfOrder: gapError.eventsOutOfOrder } : {}),
+      });
     }
     if (waited.status === 'failed') {
-      // A lost/failed wait is still a transport-level failure: the existing
-      // fatal path reconnects (and the worker's ledger retry picks it up).
+      // Wait failure and data loss in the same turn: eventsLost is the terminal
+      // failure (never retried/replayed), with the wait error kept as its cause.
+      if (gapError) {
+        gapError.cause = waited.error;
+        host.fatal(gapError);
+        return;
+      }
+      // A lost/failed wait without loss keeps the existing transport-level
+      // fatal path: reconnect, and the worker's ledger retry picks it up.
       host.fatal(waited.error);
       return;
     }
     if (waited.status === 'unconfirmed') {
-      // Never replay input the SDK accepted but did not report consuming.
-      host.fatal(dshEventsLostError(eventsLost)
-        ?? new Error('dsh did not confirm consumption of accepted input'));
+      // Never replay input the SDK accepted but did not report consuming; a
+      // concurrent loss is the more specific failure, with unconfirmed as cause.
+      if (gapError) {
+        gapError.cause = new Error('dsh did not confirm consumption of accepted input');
+        host.fatal(gapError);
+        return;
+      }
+      host.fatal(new Error('dsh did not confirm consumption of accepted input'));
       return;
     }
     attached.turn = null;
@@ -309,6 +382,7 @@ export function createDshDriver({ config, logger, host, timeouts, probe }) {
     const params = { sessionId: attached.sessionId, contentBlocks: [{ type: 'text', text: body }] };
     if (Buffer.byteLength(JSON.stringify(params)) + 128 > DSH_FRAME_LIMIT_BYTES) {
       const error = new Error(`dsh input exceeds the ${DSH_FRAME_LIMIT_BYTES}-byte SDK frame limit`);
+      error.code = FRAME_TOO_LARGE_CODE;
       if (primary) { attached.turn = null; handle.ended({ error, refused: true }); }
       else handle.dropped(error);
       return false;
@@ -493,14 +567,27 @@ export function createDshDriver({ config, logger, host, timeouts, probe }) {
     },
     prompt(body, handle) {
       const attached = link;
+      // Resolve the tracker before marking the turn attached: a transport
+      // without one is a wiring failure, not a turn that runs unobserved.
+      const stream = streamOf(attached);
       const turn = { handle, entries: [], state: dshTurnState({ sessionId: attached.sessionId }) };
       attached.turn = turn;
-      const stream = streamOf(attached);
       // The turn window opens before the prompt is sent, so a loss already
       // pending on the lease is inherited and any gap arriving for this turn is
       // attributed to it; a refused prompt closes the window without a turn.
-      stream?.noteTurnStart?.();
-      if (!send(attached, turn, body, handle, true)) stream?.noteTurnEnd?.();
+      stream.noteTurnStart();
+      // Events that arrived before this turn had a reducer (during open/resume
+      // or between turns) are buffered on the lease tracker; feed them in order
+      // before the new input's events. A malformed event fails its own seq.
+      for (const item of stream.takePendingEvents()) {
+        try {
+          applyEventEffects(turn, item.params);
+        } catch (error) {
+          stream.recordProcessingFailure(item.seq);
+          logger?.warn?.('dsh_turn_event_failed', { error: error?.message ?? String(error), seq: item.seq });
+        }
+      }
+      if (!send(attached, turn, body, handle, true)) stream.noteTurnEnd();
       else void settle(attached, turn);
     },
     canSteer: () => Boolean(link?.turn && !link.turn.state.cancelled),

@@ -310,7 +310,7 @@ test('a missing cache reading invalidates the whole turn even after later measur
   f.driver.prompt('input', f.turn);
   await f.acknowledge();
   for (const cacheReadTokens of [0, undefined, 3]) {
-    f.event('assistant/message', { usage: { inputTokens: 10, cacheReadTokens, outputTokens: 1 } });
+    f.event('assistant/message', { message: { content: [{ type: 'text', text: 'step' }] }, usage: { inputTokens: 10, cacheReadTokens, outputTokens: 1 } });
   }
   const usages = f.seen.filter(([name]) => name === 'usage').map(([, data]) => data);
   // The quality panel reads the paired 'turn' totals: a step that does not
@@ -473,8 +473,10 @@ test('a plain gap fails the turn with the gap error and leaves the connection al
   f.event('turn/end', { reason: { kind: 'completed' } }); // seq 3
   await f.idle();
   const ended = f.seen.find(([name]) => name === 'end')[1];
-  assert.equal(ended.error.message, 'dsh event stream gap: seq 2..2');
-  assert.deepEqual(ended.error.eventsLost, [{ kind: 'gap', fromSeq: 2, toSeq: 2, reason: 'translate_failed' }]);
+  assert.equal(ended.error.message, 'event stream gap: seq 2..2');
+  assert.equal(ended.error.eventsLost, true);
+  assert.deepEqual(ended.error.eventsLostRanges, [[2, 2]]);
+  assert.equal(ended.error.code, 'EVENTS_LOST');
   assert.equal(f.seen.some(([name]) => name === 'fatal'), false, 'a plain gap never kills the shared process');
   assert.equal(f.transport.running, true, 'the connection stays open');
 
@@ -487,6 +489,91 @@ test('a plain gap fails the turn with the gap error and leaves the connection al
     'a later dense turn still completes on the same lease');
 });
 
+test('an event observed after open and before the turn is reduced into the first turn', async t => {
+  const f = await fixture(t);
+  // A valid event arrives after the session opened (attached, no active turn):
+  // the lease tracker buffers it for the next turn's reducer instead of the
+  // driver silently dropping it.
+  f.event('assistant/message', { message: { content: [{ type: 'text', text: 'early' }] } });
+  f.driver.prompt('input', f.turn());
+  await f.acknowledge(); // user/message seq 2
+  f.event('turn/end', { reason: { kind: 'completed' } }); // seq 3
+  await f.idle();
+  const ended = f.seen.find(([name]) => name === 'end')[1];
+  assert.deepEqual(ended, {}, 'a buffered valid event is not a loss');
+  const notes = f.seen.filter(([name]) => name === 'note').map(([, value]) => value);
+  assert.deepEqual(notes, ['early'], 'the open-to-turn event reached the host note');
+});
+
+test('a cancelled turn with lost events reports the gap and its structured metadata', async t => {
+  const f = await fixture(t);
+  const handle = f.turn();
+  f.driver.prompt('input', handle);
+  await f.acknowledge(); // seq 1
+  const cancelled = f.driver.cancel();
+  f.gap(2, 2, 'oversized');
+  f.event('turn/end', { reason: { kind: 'aborted' } }); // seq 3
+  await f.idle(3);
+  await cancelled;
+  const ended = f.seen.find(([name]) => name === 'end')[1];
+  assert.equal(ended.error.message, 'event stream gap: seq 2..2');
+  assert.equal(ended.error.eventsLost, true);
+  assert.deepEqual(ended.error.eventsLostRanges, [[2, 2]]);
+  assert.equal(ended.error.code, 'EVENTS_LOST');
+});
+
+test('a lost connection with pending loss folds the gap into the exit error', async t => {
+  const f = await fixture(t);
+  f.driver.prompt('input', f.turn());
+  await f.acknowledge(); // seq 1
+  f.gap(2, 2, 'oversized');
+  f.fake.client.lose(new Error('dsh exited (code 1, signal null)'));
+  await flush();
+  const exit = f.exits.at(-1);
+  assert.ok(exit?.error, 'the transport reported its exit error');
+  assert.equal(exit.error.message, 'event stream gap: seq 2..2');
+  assert.equal(exit.error.eventsLost, true);
+  assert.deepEqual(exit.error.eventsLostRanges, [[2, 2]]);
+  assert.equal(exit.error.code, 'EVENTS_LOST');
+  assert.match(String(exit.error.cause?.message ?? exit.error.cause), /dsh exited/);
+});
+
+test('a failed wait with lost events reports the loss and keeps the wait error as cause', async t => {
+  const waitError = Object.assign(new Error('wait RPC exploded'), { code: 'DSH_RPC_TIMEOUT' });
+  const f = await fixture(t, {
+    answer: method => (method === 'session/wait' ? { reject: waitError } : undefined),
+  });
+  f.driver.prompt('input', f.turn());
+  f.gap(1, 1, 'oversized');
+  await flush();
+  await flush();
+  await flush();
+  const fatal = f.seen.find(([name]) => name === 'fatal')[1];
+  assert.equal(fatal.message, 'event stream gap: seq 1..1');
+  assert.equal(fatal.eventsLost, true);
+  assert.deepEqual(fatal.eventsLostRanges, [[1, 1]]);
+  assert.equal(fatal.code, 'EVENTS_LOST');
+  assert.match(String(fatal.cause?.message ?? fatal.cause), /wait RPC exploded/, 'the original wait error is retained as cause');
+});
+
+test('a transport takes pending loss for a stop and never reports it twice', async t => {
+  const f = await fixture(t);
+  f.driver.prompt('input', f.turn());
+  await f.acknowledge(); // seq 1
+  f.gap(2, 2, 'oversized');
+  const loss = f.transport.takeEventLoss();
+  assert.equal(loss.message, 'event stream gap: seq 2..2');
+  assert.equal(loss.eventsLost, true);
+  assert.deepEqual(loss.eventsLostRanges, [[2, 2]]);
+  assert.equal(f.transport.takeEventLoss(), null, 'a second take is empty');
+});
+
+test('a transport without an event-stream tracker fails closed instead of dropping continuity', async t => {
+  const f = await fixture(t);
+  f.transport.lease = null;
+  assert.throws(() => f.driver.prompt('input', f.turn()), /no event stream tracker/);
+});
+
 test('an unannounced jump over a max-tokens turn is an error, not a truncated success', async t => {
   const f = await fixture(t);
   f.driver.prompt('input', f.turn());
@@ -496,10 +583,12 @@ test('an unannounced jump over a max-tokens turn is an error, not a truncated su
   f.event('turn/end', { reason: { kind: 'max-tokens' } }); // seq 4
   await f.idle();
   const ended = f.seen.find(([name]) => name === 'end')[1];
-  assert.equal(ended.error.message, 'dsh event stream gap: seq 2..2');
+  assert.equal(ended.error.message, 'event stream gap: seq 2..2');
   assert.equal(ended.truncated, undefined, 'truncated success is overridden by eventsLost');
   assert.equal(ended.error.failure, undefined);
-  assert.deepEqual(ended.error.eventsLost, [{ kind: 'gap', fromSeq: 2, toSeq: 2, reason: 'unannounced' }]);
+  assert.equal(ended.error.eventsLost, true);
+  assert.deepEqual(ended.error.eventsLostRanges, [[2, 2]]);
+  assert.equal(ended.error.code, 'EVENTS_LOST');
 });
 
 test('a duplicate event is not reduced twice and still fails the turn as out of order', async t => {
@@ -513,8 +602,10 @@ test('a duplicate event is not reduced twice and still fails the turn as out of 
   assert.deepEqual(f.seen.filter(([name]) => name === 'note').map(([, value]) => value), ['once'],
     'the duplicate event authored no second note');
   const ended = f.seen.find(([name]) => name === 'end')[1];
-  assert.equal(ended.error.message, 'dsh event stream out of order: seq 2 (expected 3)');
-  assert.deepEqual(ended.error.eventsLost, [{ kind: 'out-of-order', seq: 2, expected: 3 }]);
+  assert.equal(ended.error.message, 'event stream out of order: seq 2 (expected 3)');
+  assert.equal(ended.error.eventsLost, true);
+  assert.deepEqual(ended.error.eventsLostRanges, []);
+  assert.equal(ended.error.code, 'EVENTS_OUT_OF_ORDER');
   assert.equal(f.seen.some(([name]) => name === 'fatal'), false);
 });
 
@@ -526,7 +617,7 @@ test('unconfirmed accepted input plus eventsLost reports the gap on the fatal pa
   f.event('turn/end', { reason: { kind: 'completed' } });
   await f.idle(5);
   const fatal = f.seen.find(([name]) => name === 'fatal')[1];
-  assert.equal(fatal.message, 'dsh event stream gap: seq 1..1');
+  assert.equal(fatal.message, 'event stream gap: seq 1..1');
   assert.equal(f.seen.some(([name]) => name === 'end'), false, 'never a completed turn');
 });
 
@@ -608,6 +699,7 @@ test('oversized input is refused before writing any SDK frame', async t => {
   assert.equal(f.calls('session/wait').length, 0);
   const result = f.seen.find(([name]) => name === 'end')[1];
   assert.equal(result.refused, true);
+  assert.equal(result.error.code, 'FRAME_TOO_LARGE');
   assert.match(result.error.message, /frame limit/);
 });
 

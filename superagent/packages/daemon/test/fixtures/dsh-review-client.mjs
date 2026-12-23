@@ -59,6 +59,8 @@ export function createReviewDshClient({ running = false, reply = null } = {}) {
         releases: 0,
         opens: 0,
         resumes: [],
+        eventStream: new DshEventStream({ sessionId: `review-session-${sessionSeq}` }),
+        ovsaSeq: 0,
         async open() {
           lease.opens += 1;
           lease.state = 'open';

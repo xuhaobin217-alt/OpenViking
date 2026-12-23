@@ -348,6 +348,47 @@ describe('SessionRuntime: turns', () => {
     await env.runtime.stop();
   });
 
+  it('carries structured event-loss fields and the cause on TurnInfo', async () => {
+    const env = newRuntime();
+    await start(env);
+    env.runtime.submit([{ text: 'one', seq: 1 }]);
+    const first = await env.script.next('prompt');
+    first.turn.acknowledged();
+    const waitError = Object.assign(new Error('wait RPC exploded'), { code: 'DSH_RPC_TIMEOUT' });
+    const loss = Object.assign(new Error('event stream gap: seq 2..402'), {
+      eventsLost: true, eventsLostRanges: [[2, 402]], eventsLostCode: 'EVENTS_LOST', cause: waitError,
+    });
+    first.turn.ended({ error: loss });
+    const info = env.failed.at(-1);
+    assert.equal(info.error, 'event stream gap: seq 2..402');
+    assert.equal(info.eventsLost, true);
+    assert.deepEqual(info.eventsLostRanges, [[2, 402]]);
+    assert.equal(info.eventsLostCode, 'EVENTS_LOST');
+    assert.equal(info.cause, 'wait RPC exploded');
+    await env.runtime.stop();
+  });
+
+  it('keeps structured event-loss metadata when cancelling replaces the error text', async () => {
+    const env = newRuntime();
+    await start(env);
+    env.runtime.submit([{ text: 'one', seq: 1 }]);
+    const first = await env.script.next('prompt');
+    first.turn.acknowledged();
+    assert.equal(env.runtime.cancelTurn(), true);
+    (await env.script.next('cancel')).resolve({});
+    const loss = Object.assign(new Error('event stream gap: seq 2..2'), {
+      eventsLost: true, eventsLostRanges: [[2, 2]], eventsLostCode: 'EVENTS_LOST',
+    });
+    first.turn.ended({ error: loss });
+    const info = env.failed.at(-1);
+    assert.equal(info.error, 'agy turn ended: cancelled');
+    assert.equal(info.eventsLost, true);
+    assert.deepEqual(info.eventsLostRanges, [[2, 2]]);
+    assert.equal(info.eventsLostCode, 'EVENTS_LOST');
+    assert.equal(info.cause, 'event stream gap: seq 2..2');
+    await env.runtime.stop();
+  });
+
   it('reports a cut-short answer as a succeeded turn that says it was truncated', async () => {
     const env = newRuntime();
     await start(env, 'ses-cut');

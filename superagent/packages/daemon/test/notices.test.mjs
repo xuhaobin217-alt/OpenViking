@@ -119,20 +119,24 @@ describe('automatic claude fallback', () => {
     assert.equal(requests[0].allowModelFallback, true);
   });
 
-  it('does not switch runtimes for an event-stream gap, even when its seq collides with provider codes', async () => {
-    for (const [seq, error] of [
-      [402, 'dsh event stream gap: seq 2..402'],
-      [429, 'dsh event stream gap: seq 2..429'],
-      [500, 'dsh event stream gap: seq 2..500'],
-      [599, 'dsh event stream gap: seq 2..599'],
-      [3003, 'dsh event stream gap: seq 2..3003'],
-      [3083, 'dsh event stream gap: seq 2..3083'],
-      [429, 'dsh event stream out of order: seq 429 (expected 430)'],
-      [3003, 'dsh event stream out of order: seq 3003 (expected 3004)'],
+  it('does not switch runtimes for a structured event-stream loss, whatever the text or seqs say', async () => {
+    for (const [seq, message] of [
+      [402, 'event stream gap: seq 2..402'],
+      [429, 'event stream gap: seq 2..429'],
+      [500, 'event stream gap: seq 2..500'],
+      [599, 'event stream gap: seq 2..599'],
+      [3003, 'event stream gap: seq 2..3003'],
+      [3083, 'event stream gap: seq 2..3083'],
+      [429, 'event stream out of order: seq 429 (expected 430)'],
+      [3003, 'event stream out of order: seq 3003 (expected 3004)'],
+      [429, 'WRAPPED timeout, HTTP 429 rate limited, 3003 gateway'],
     ]) {
-      const { policy, calls, delivered, replies, ownerNotices } = makeFallbackPolicy();
+      const { policy, calls, delivered, replies, ownerNotices, activities } = makeFallbackPolicy();
+      const loss = seq === 429 && message.startsWith('WRAPPED')
+        ? { eventsLost: true, eventsLostRanges: [], eventsLostCode: 'EVENTS_OUT_OF_ORDER' }
+        : { eventsLost: true, eventsLostRanges: [[2, seq]], eventsLostCode: 'EVENTS_LOST' };
       assert.equal(
-        await policy.onTurnFailed({ inboundSeqs: [1], error }),
+        await policy.onTurnFailed({ inboundSeqs: [1], error: message, ...loss }),
         false,
         `seq ${seq} must not fall back`,
       );
@@ -140,8 +144,10 @@ describe('automatic claude fallback', () => {
       assert.equal(delivered.length, 0, `seq ${seq} must not replay the input`);
       assert.equal(ownerNotices.length, 0, `seq ${seq} must not be reported as a runtime outage`);
       assert.equal(replies.length, 1, `seq ${seq} gets the ordinary chat failure notice`);
-      assert.match(replies[0].text, /这一轮处理异常：dsh event stream (?:gap|out of order)/);
+      assert.match(replies[0].text, /这一轮处理异常：/);
       assert.doesNotMatch(replies[0].text, /已自动切换/);
+      const failure = activities.find((entry) => entry.kind === 'agent.failure_notice');
+      assert.ok(failure, 'the loss is still reported as a turn failure');
     }
   });
 

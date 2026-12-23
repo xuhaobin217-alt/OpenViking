@@ -32,7 +32,7 @@ function lostError(message = 'dsh exited (code 1, signal null)') {
 
 // The fake client below plays the wire layer: tests write DSH-shaped payloads
 // and the shared helper normalizes them into the OVSA payload the daemon consumes.
-function fakeClient({ prompt = null, wait = null, consumePrompt = true, holdCancelWait = false, emitOnOpen = null } = {}) {
+function fakeClient({ prompt = null, wait = null, consumePrompt = true, holdCancelWait = false, emitOnOpen = null, emitOnResume = null } = {}) {
   const client = {
     running: true,
     handshake: { provider: 'deepseek-official', model: 'deepseek-flash' },
@@ -78,6 +78,12 @@ function fakeClient({ prompt = null, wait = null, consumePrompt = true, holdCanc
           lease.sessionId = sessionId;
           if (client.failResume) { lease.state = 'failed'; throw client.failResume; }
           lease.state = 'open';
+          if (emitOnResume) {
+            for (const item of emitOnResume(lease)) {
+              if (item.gap) lease.emitGap(item.gap.fromSeq, item.gap.toSeq, item.gap.reason);
+              else lease.emit(item);
+            }
+          }
           return { sessionId };
         },
         async setAuthority(authority) {
@@ -757,15 +763,77 @@ describe('DshWorkerPool', () => {
     t.after(() => pool.close());
     const result = await pool.start({ task: task(), prompt: 'work', authority: 'tok', policy: 'P',
       model: null, effort: null }).done;
-    assert.equal(result.error, 'dsh event stream gap: seq 1..1');
+    assert.equal(result.error, 'event stream gap: seq 1..1');
     assert.equal(result.eventsLost, true);
-    assert.deepEqual(result.eventsLostRanges, [
-      { kind: 'gap', fromSeq: 1, toSeq: 1, reason: 'oversized' },
-    ]);
+    assert.deepEqual(result.eventsLostRanges, [[1, 1]]);
+    assert.equal(result.eventsLostCode, 'EVENTS_LOST');
     // The prompt's own user/message is seq 2 (the gap covered seq 1), so the
     // input is still proven consumed and the failure is the gap, not unconfirmed.
     assert.equal(result.unconfirmed, undefined);
     assert.equal(client.leases[0].releases, 1);
+  });
+
+  it('drains an event observed during open() into the first turn instead of dropping it', async (t) => {
+    const { config, task } = setup(t);
+    const client = fakeClient({
+      emitOnOpen: () => [{ type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'early' }] } } }],
+    });
+    const pool = new DshWorkerPool({ client, config });
+    t.after(() => pool.close());
+    const result = await pool.start({ task: task(), prompt: 'work', authority: 'tok', policy: 'P',
+      model: null, effort: null }).done;
+    assert.equal(result.error, null, 'a valid buffered event is not a loss');
+    assert.equal(result.eventsLost, undefined);
+    assert.equal(result.text, 'early\nfinished', 'the open-time event was reduced before the prompt reply');
+  });
+
+  it('drains an event observed during resume() into the first turn', async (t) => {
+    const { config, task } = setup(t);
+    const client = fakeClient({
+      emitOnResume: () => [{ type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'resumed' }] } } }],
+    });
+    const pool = new DshWorkerPool({ client, config });
+    t.after(() => pool.close());
+    const result = await pool.start({ task: task({ native_session: 'stored', turns: 2 }), prompt: 'work',
+      authority: 'tok', policy: 'P', model: null, effort: null }).done;
+    assert.equal(result.error, null);
+    assert.equal(result.text, 'resumed\nfinished');
+  });
+
+  it('fails closed when the lease has no event stream tracker', async (t) => {
+    const { config, task } = setup(t);
+    const client = fakeClient();
+    const original = client.lease.bind(client);
+    client.lease = (spec) => {
+      const lease = original(spec);
+      lease.eventStream = null;
+      return lease;
+    };
+    const pool = new DshWorkerPool({ client, config });
+    t.after(() => pool.close());
+    const result = await pool.start({ task: task(), prompt: 'work', authority: 'tok', policy: 'P',
+      model: null, effort: null }).done;
+    assert.match(result.error, /no event stream tracker/);
+    assert.equal(client.leases[0].releases, 1, 'the opened lease is closed, not left untracked');
+  });
+
+  it('keeps the failed wait error as cause when eventsLost decides the terminal failure', async (t) => {
+    const { config, task } = setup(t);
+    const client = fakeClient({
+      prompt: (lease) => lease.emitGap(2, 2, 'oversized'),
+      wait: () => Promise.reject(Object.assign(new Error('wait RPC exploded'), { code: 'DSH_RPC_TIMEOUT' })),
+    });
+    const pool = new DshWorkerPool({ client, config });
+    t.after(() => pool.close());
+    const result = await pool.start({ task: task(), prompt: 'work', authority: 'tok', policy: 'P',
+      model: null, effort: null }).done;
+    assert.equal(result.error, 'event stream gap: seq 2..2');
+    assert.equal(result.eventsLost, true);
+    assert.deepEqual(result.eventsLostRanges, [[2, 2]]);
+    assert.equal(result.failure, undefined);
+    assert.equal(result.connectionLost, undefined);
+    assert.match(result.cause, /wait RPC exploded/, 'the original wait error stays as cause');
+    assert.equal(client.leases[0].releases, 1, 'the gap failure still clears the ledger and closes the lease');
   });
 
   it('fails the turn on a gap: eventsLost metadata, non-transient, lease closed', async (t) => {
@@ -782,13 +850,12 @@ describe('DshWorkerPool', () => {
     const result = await pool.start({ task: task(), prompt: 'work', authority: 'tok', policy: 'P',
       model: null, effort: null }).done;
     gap = false;
-    assert.equal(result.error, 'dsh event stream gap: seq 2..2');
+    assert.equal(result.error, 'event stream gap: seq 2..2');
     assert.equal(result.eventsLost, true);
     assert.equal(result.truncated, false);
     assert.equal(result.failure, undefined, 'a gap is not a model failure');
-    assert.deepEqual(result.eventsLostRanges, [
-      { kind: 'gap', fromSeq: 2, toSeq: 2, reason: 'oversized' },
-    ]);
+    assert.deepEqual(result.eventsLostRanges, [[2, 2]]);
+    assert.equal(result.eventsLostCode, 'EVENTS_LOST');
     // Non-connectionLost failed turn: ledger cleared and the lease sealed.
     assert.equal(client.leases[0].releases, 1);
     assert.equal(pool.book.taskSession('t1')?.sessionId ?? null, null);
@@ -812,13 +879,11 @@ describe('DshWorkerPool', () => {
     t.after(() => pool.close());
     const result = await pool.start({ task: task(), prompt: 'work', authority: 'tok', policy: 'P',
       model: null, effort: null }).done;
-    assert.equal(result.error, 'dsh event stream gap: seq 2..2');
+    assert.equal(result.error, 'event stream gap: seq 2..2');
     assert.equal(result.eventsLost, true);
     assert.equal(result.truncated, false);
     assert.equal(result.failure, undefined);
-    assert.deepEqual(result.eventsLostRanges, [
-      { kind: 'gap', fromSeq: 2, toSeq: 2, reason: 'unannounced' },
-    ]);
+    assert.deepEqual(result.eventsLostRanges, [[2, 2]]);
   });
 
   it('prefers the gap message when the accepted input was also unconfirmed', async (t) => {
@@ -834,7 +899,7 @@ describe('DshWorkerPool', () => {
     t.after(() => pool.close());
     const result = await pool.start({ task: task(), prompt: 'dropped', authority: 'tok', policy: 'P',
       model: null, effort: null }).done;
-    assert.equal(result.error, 'dsh event stream gap: seq 1..1');
+    assert.equal(result.error, 'event stream gap: seq 1..1');
     assert.equal(result.unconfirmed, true, 'the unconfirmed input is still reported');
     assert.equal(result.eventsLost, true);
     assert.equal(client.leases[0].releases, 1);
@@ -859,9 +924,8 @@ describe('DshWorkerPool', () => {
     const result = await handle.done;
     assert.equal(result.error, 'stopped', 'cancellation/stop semantics are preserved');
     assert.equal(result.eventsLost, true, 'the loss is not lost');
-    assert.deepEqual(result.eventsLostRanges, [
-      { kind: 'gap', fromSeq: 2, toSeq: 2, reason: 'oversized' },
-    ]);
+    assert.deepEqual(result.eventsLostRanges, [[2, 2]]);
+    assert.equal(result.eventsLostCode, 'EVENTS_LOST');
     assert.equal(client.leases[0].releases, 0, 'a stopped turn keeps its session');
   });
 
@@ -938,10 +1002,63 @@ describe('WorkerExecutor over the shared DSH client', () => {
     const executor = new WorkerExecutor({ config, dshClient: client });
     t.after(() => executor.close());
     const result = await executor.start({ task: task(), prompt: 'work', authority: 'tok' }).done;
-    assert.equal(result.error, 'dsh event stream gap: seq 2..2');
+    assert.equal(result.error, 'event stream gap: seq 2..2');
     assert.equal(result.transient, false, 'a gap may follow side effects; never retry automatically');
     assert.equal(result.eventsLost, true);
     assert.equal(result.connectionLost, undefined);
+  });
+
+  it('drops a provider failure leaked beside a gap (failure must stay null)', async (t) => {
+    const { config, task } = setup(t);
+    const client = fakeClient({
+      prompt: (lease) => {
+        lease.emitGap(2, 2, 'oversized');
+        lease.emit({ type: 'turn/end', data: { reason: { kind: 'error',
+          error: { message: 'rate limited', status: 429, code: 'rate_limit' } } } });
+      },
+    });
+    const executor = new WorkerExecutor({ config, dshClient: client });
+    t.after(() => executor.close());
+    const result = await executor.start({ task: task(), prompt: 'work', authority: 'tok' }).done;
+    assert.equal(result.error, 'event stream gap: seq 2..2');
+    assert.equal(result.failure, undefined, 'the superseded provider failure is not a model failure');
+    assert.equal(result.transient, false);
+    assert.equal(result.eventsLost, true);
+    assert.deepEqual(result.eventsLostRanges, [[2, 2]]);
+    assert.match(result.cause, /rate limited/, 'the original provider error survives only as cause');
+  });
+
+  it('keeps a gap non-transient even when the connection was also lost', async (t) => {
+    const { config, task } = setup(t);
+    const client = fakeClient({
+      prompt: (lease) => lease.emitGap(2, 2, 'oversized'),
+      wait: (lease) => new Promise((_resolve, reject) => { lease.rejectWait = reject; }),
+    });
+    const executor = new WorkerExecutor({ config, dshClient: client });
+    t.after(() => executor.close());
+    const handle = executor.start({ task: task(), prompt: 'work', authority: 'tok' });
+    await new Promise((resolve) => setImmediate(resolve));
+    client.lose('dsh connection lost: dsh exited (code 1, signal null)');
+    const result = await handle.done;
+    assert.equal(result.error, 'event stream gap: seq 2..2');
+    assert.equal(result.eventsLost, true);
+    assert.equal(result.connectionLost, true, 'the transport loss stays visible as metadata');
+    assert.equal(result.transient, false, 'a gap is never retried, even with connectionLost');
+    assert.equal(result.failure, undefined);
+    assert.deepEqual(result.eventsLostRanges, [[2, 2]]);
+  });
+
+  it('refuses an oversized prompt before leasing a session (FRAME_TOO_LARGE, no retry)', async (t) => {
+    const { config, task } = setup(t);
+    const client = fakeClient();
+    const executor = new WorkerExecutor({ config, dshClient: client });
+    t.after(() => executor.close());
+    const result = await executor.start({ task: task(), prompt: 'x'.repeat(16_000_001), authority: 'tok' }).done;
+    assert.match(result.error, /frame limit/);
+    assert.equal(result.code, 'FRAME_TOO_LARGE');
+    assert.equal(result.transient, false);
+    assert.equal(client.leases.length, 0, 'no session was opened for a frame that cannot be sent');
+    assert.equal(client.running, true);
   });
 
   it('keeps high-seq gap losses non-transient across seq/status collisions', async (t) => {
@@ -959,15 +1076,13 @@ describe('WorkerExecutor over the shared DSH client', () => {
       const executor = new WorkerExecutor({ config, dshClient: client });
       try {
         const result = await executor.start({ task: task(), prompt: 'work', authority: 'tok' }).done;
-        assert.equal(result.error, `dsh event stream gap: seq 2..${seq}`, `seq ${seq}`);
+        assert.equal(result.error, `event stream gap: seq 2..${seq}`, `seq ${seq}`);
         assert.equal(result.transient, false, `seq ${seq} must not be retried`);
         assert.equal(result.failure, undefined, `seq ${seq} is not a model failure`);
         assert.equal(result.eventsLost, true, `seq ${seq}`);
         assert.equal(result.connectionLost, undefined, `seq ${seq}`);
-        assert.deepEqual(result.eventsLostRanges, [
-          { kind: 'gap', fromSeq: 2, toSeq: seq - 1, reason: 'unannounced' },
-          { kind: 'gap', fromSeq: seq, toSeq: seq, reason: 'oversized' },
-        ], `seq ${seq}`);
+        assert.deepEqual(result.eventsLostRanges, [[2, seq]], `seq ${seq}`);
+        assert.equal(result.eventsLostCode, 'EVENTS_LOST', `seq ${seq}`);
         assert.equal(client.leases.length, 1, `seq ${seq} opened one lease`);
         assert.equal(client.leases[0].releases, 1, `seq ${seq}: non-connectionLost failure closes the lease`);
         assert.equal(executor.dshPool.book.taskSession('t1')?.sessionId ?? null, null,

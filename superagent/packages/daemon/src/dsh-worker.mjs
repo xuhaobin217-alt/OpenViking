@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0
 
 import { dshBindSpec } from './dsh-config.mjs';
-import { DSH_METHODS, isDshSessionLost } from './dsh-contract.mjs';
+import { DSH_ERROR_CODES, DSH_FRAME_LIMIT_BYTES, DSH_METHODS, isDshSessionLost } from './dsh-contract.mjs';
 import { DshSessionBook, taskScope } from './dsh-session-book.mjs';
 import { dshModelSelection } from './dsh-runtime.mjs';
 import {
@@ -10,6 +10,7 @@ import {
   isDshConnectionLost, waitForDshTurn,
 } from './dsh-turn.mjs';
 import { DSH_OVSA_NOTIFICATIONS, dshEventsLostError } from './dsh-event-stream.mjs';
+import { eventLossFields } from './notices.mjs';
 
 // One worker turn on the shared DSH process. A task keeps its session across
 // turns: the lease is never released (release seals a session in DSH 0.3.0, and
@@ -20,6 +21,19 @@ import { DSH_OVSA_NOTIFICATIONS, dshEventsLostError } from './dsh-event-stream.m
 // other worker runtime; this is only an optional safety cap on the pool.
 export const DSH_WORKER_DEFAULT_CONCURRENCY = 0;
 export const DSH_WORKER_MAX_CONCURRENCY = 16;
+
+const FRAME_TOO_LARGE_CODE = DSH_ERROR_CODES.frameTooLarge ?? DSH_ERROR_CODES.FRAME_TOO_LARGE ?? 'FRAME_TOO_LARGE';
+
+// The shared SDK frame limit includes the JSON-RPC envelope (id/method/params),
+// so the request's encoded params plus a small envelope reserve is the bound.
+// Checked before writing: an oversized prompt must fail at once, not wait for
+// the peer's own frame-limit timeout.
+export function dshRequestTooLarge(params) {
+  if (Buffer.byteLength(JSON.stringify(params)) + 128 <= DSH_FRAME_LIMIT_BYTES) return null;
+  const error = new Error(`dsh input exceeds the ${DSH_FRAME_LIMIT_BYTES}-byte SDK frame limit`);
+  error.code = FRAME_TOO_LARGE_CODE;
+  return error;
+}
 
 /** The worker-turn cap for a configuration; 0/absent leaves it to the scheduler. */
 export function dshWorkerConcurrency(config = {}) {
@@ -197,10 +211,20 @@ export class DshWorkerPool {
       if (!this.client.running) {
         return { text: '', error: `dsh client is ${this.client.stateName ?? 'stopped'}`, connectionLost: true };
       }
+      // Refuse an oversized prompt before leasing/opening a session: it would
+      // exceed the SDK's frame limit anyway, and failing fast avoids waiting for
+      // a peer timeout and leaves no ledger/session to unwind.
+      const promptParams = { contentBlocks: [{ type: 'text', text: prompt }] };
+      const oversized = dshRequestTooLarge(promptParams);
+      if (oversized) return { text: '', error: oversized.message, code: oversized.code };
       let opened;
       try {
         opened = await this._leaseFor({ task, policy, authority });
         const { lease } = opened;
+        // Continuity tracking is a property of the lease, created before bind
+        // open. A lease without it cannot prove which events arrived; starting
+        // the turn would silently disable loss detection, so fail closed.
+        if (!lease.eventStream) throw new Error('dsh lease has no event stream tracker');
         // A reused session keeps the MCP closure its creation decorated, but
         // the token in it was revoked when the previous turn ended. Hand the
         // live session this turn's token before its first request.
@@ -227,8 +251,25 @@ export class DshWorkerPool {
         // releasing it would seal the session in DSH. A fresh session with
         // nothing recorded is closed.
         this.book.releaseTaskClaim(opened.claim);
+        // A stop between open() and the turn still must not drop losses the
+        // lease tracker observed while opening: keep them as stopped metadata.
+        let extras = {};
+        const stream = opened.lease.eventStream;
+        if (stream) {
+          stream.failPendingEvents();
+          const lost = stream.takeEventsLost();
+          const gapError = dshEventsLostError(lost);
+          if (gapError) {
+            this.logger?.warn?.('dsh_worker_events_lost', {
+              sessionId: opened.lease.sessionId, eventsLost: lost,
+              eventsLostRanges: gapError.eventsLostRanges,
+              ...(gapError.eventsOutOfOrder?.length ? { eventsOutOfOrder: gapError.eventsOutOfOrder } : {}),
+            });
+            extras = eventLossFields(gapError);
+          }
+        }
         if (!opened.reused && !opened.restored) await this.book.close(opened.entry);
-        return { text: '', error: 'stopped' };
+        return { text: '', error: 'stopped', ...extras };
       }
       return await this._run({ task, ...opened, prompt, model, effort, onSession, control });
     } finally {
@@ -238,42 +279,72 @@ export class DshWorkerPool {
 
   async _run({ task, lease, entry, claim, prompt, model, effort, onSession, control }) {
     const state = dshTurnState({ sessionId: lease.sessionId });
-    // The lease's continuity tracker was created before bind/open; the turn
-    // listener only feeds the reducer. Losses observed before this turn are
-    // adopted by noteTurnStart and fail this turn with the rest.
-    const stream = lease.eventStream ?? null;
-    stream?.noteTurnStart?.();
+    // The lease's continuity tracker was created before bind/open. Accepted
+    // events observed before this turn's listener existed are buffered there:
+    // take them in order and feed the reducer now, then attach the live
+    // listener. Losses observed before this turn are adopted by noteTurnStart.
+    const stream = lease.eventStream;
+    if (!stream) throw new Error('dsh lease has no event stream tracker');
+    stream.noteTurnStart();
+    for (const item of stream.takePendingEvents()) {
+      try {
+        applyDshTurnEvent(state, item.params);
+      } catch (error) {
+        stream.recordProcessingFailure(item.seq);
+        this.logger?.warn?.('dsh_worker_event_failed', { error: error?.message ?? String(error), seq: item.seq });
+      }
+    }
     const off = lease.onNotification(({ method, params }) => {
       // S1: OVSA events only; gaps/status were handled by the lease tracker and
       // native `session.event` never reaches a listener.
-      if (method === DSH_OVSA_NOTIFICATIONS.event) applyDshTurnEvent(state, params);
+      if (method !== DSH_OVSA_NOTIFICATIONS.event) return;
+      applyDshTurnEvent(state, params);
+      // Applied: the event is no longer waiting for a consumer. If the reducer
+      // threw, the lease's listener catch records its seq as processing_failed.
+      stream.consumeEvent(params?.seq);
     });
     // `knownOutcome` is the verdict a caller already took: the success path
     // needs it before `finish` is reached (`outcome.error`, `failure`), and
     // computing the terminal verdict twice per turn is pure duplicate work.
     const finish = (error = null, extra = {}, knownOutcome = null) => {
-      // Take the stream losses before detaching the listener: an unexplained
-      // jump, a gap, or a duplicate observed during the turn (or pending from
-      // before it) becomes this turn's explicit error. A stopped turn keeps its
-      // control-flow verdict and carries the losses as metadata.
-      const eventsLost = stream?.takeEventsLost?.() ?? [];
+      // Detach first, then take the stream losses: an unexplained jump, a gap,
+      // a duplicate, or an event still buffered without a consumer becomes this
+      // turn's explicit loss. A stopped turn keeps its control-flow verdict and
+      // carries the losses as metadata.
+      const priorError = error;
+      const priorCause = extra?.cause;
       off();
+      stream.failPendingEvents();
+      const eventsLost = stream.takeEventsLost();
       const gapError = dshEventsLostError(eventsLost);
       if (eventsLost.length > 0) {
-        this.logger?.warn?.('dsh_worker_events_lost', { sessionId: lease.sessionId, eventsLost });
+        this.logger?.warn?.('dsh_worker_events_lost', {
+          sessionId: lease.sessionId, eventsLost,
+          eventsLostRanges: gapError.eventsLostRanges,
+          ...(gapError.eventsOutOfOrder?.length ? { eventsOutOfOrder: gapError.eventsOutOfOrder } : {}),
+        });
       }
       // A gap verdict overrides completed/max-tokens and any other terminal
       // reason: never report a turn with missing events as a success.
       const outcome = gapError || !knownOutcome
         ? dshTurnOutcome(state, { eventsLost })
         : knownOutcome;
-      const extras = eventsLost.length > 0
-        ? { ...extra, eventsLost: true, eventsLostRanges: eventsLost }
-        : { ...extra };
-      // Connection loss and a daemon stop keep their established control-flow
-      // semantics; every other failure with lost events is reported as the
-      // stream gap (failure-first), including an unconfirmed input.
-      if (gapError && error !== 'stopped' && extras.connectionLost !== true) {
+      const extras = { ...extra };
+      delete extras.cause;
+      if (gapError) {
+        // A gap is never a model/provider failure: drop any failure carried by
+        // the superseded terminal outcome (e.g. a rate-limit status), keep the
+        // original error only as diagnostic cause, and carry the unified loss
+        // metadata (eventsLost + eventsLostRanges + target code).
+        delete extras.failure;
+        Object.assign(extras, eventLossFields(gapError));
+      }
+      // A stop keeps 'stopped' (control flow). Every other failure with lost
+      // events is the stream loss, including a lost connection (the
+      // connectionLost flag/ledger semantics stay as metadata/control flow).
+      if (gapError && error !== 'stopped') {
+        if (priorCause !== undefined) extras.cause = priorCause;
+        else if (priorError && priorError !== gapError.message) extras.cause = priorError;
         error = gapError.message;
       }
       // 'stopped' is a daemon shutdown: the task keeps the session it is in.
@@ -367,7 +438,8 @@ export class DshWorkerPool {
       if (cancellation.requested) { await cancellation.promise; return finish('stopped'); }
       const lost = isDshConnectionLost(error);
       return finish(`dsh ${lost ? 'connection lost' : 'turn failed'}: ${error?.message ?? String(error)}`,
-        { nativeSession: state.nativeSession ?? lease.sessionId, ...(lost ? { connectionLost: true } : {}) });
+        { nativeSession: state.nativeSession ?? lease.sessionId, cause: error?.message ?? String(error),
+          ...(lost ? { connectionLost: true } : {}) });
     }
   }
 }
