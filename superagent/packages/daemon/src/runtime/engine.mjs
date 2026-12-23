@@ -6,6 +6,7 @@ import { assembleConversationPolicy, policyHashOf } from '../conversation-policy
 import { safeError as safe } from '../logger.mjs';
 import { compatibleModelEffort, currentModelEntry, getRuntimeDefinition } from '../runtime-catalog.mjs';
 import { deliveryItem, receiptIds, unstartedInfo, withFailure, withReceiptIds } from '../runtime-input.mjs';
+import { eventLossFields } from '../notices.mjs';
 import { NO_TRACE } from './jsonrpc-peer.mjs';
 import { RuntimeProcess, probeProcess } from './runtime-process.mjs';
 import { SessionLedger, inboundSeqsOf } from './session-ledger.mjs';
@@ -81,11 +82,16 @@ export class RuntimeProcessTransport {
 // that already computed the set (the telemetry report does) hand it over
 // instead of walking the inputs twice.
 function outcomeOf(items, error = null, { truncated = false, inboundSeqs = null } = {}) {
+  // Structured event-stream loss travels beside the human-readable error: the
+  // safe string alone would force every generic classifier to parse prose.
+  const loss = error ? eventLossFields(error) : {};
   return withReceiptIds(
     withFailure({
       inboundSeqs: inboundSeqs ?? inboundSeqsOf(items),
       ...(error ? { error: safe(error) } : {}),
       ...(!error && truncated ? { truncated: true } : {}),
+      ...loss,
+      ...(error?.cause !== undefined ? { cause: safe(error.cause) } : {}),
     }, error),
     receiptIds(items),
   );
@@ -727,8 +733,14 @@ export class SessionRuntime {
   _endTurn(turn, { error = null, refused = false, truncated = false }) {
     // The engine alone names the ending: a turn it cancelled is cancelled,
     // whatever the CLI answered (OpenCode 1.19.5 answers end_turn to a cancel
-    // that lands while it retries a provider error).
-    const failure = turn.cancelling ? new Error(`${this.runtime} turn ended: cancelled`) : error;
+    // that lands while it retries a provider error). Data-loss metadata from
+    // the driver's error survives that verdict replacement.
+    let failure = error;
+    if (turn.cancelling) {
+      failure = new Error(`${this.runtime} turn ended: cancelled`);
+      const loss = eventLossFields(error);
+      if (Object.keys(loss).length > 0) Object.assign(failure, loss, { cause: error });
+    }
     const prompts = [turn.prompt, ...turn.steers.filter((steer) => steer.taken).map((steer) => steer.prompt)];
     if (refused && !turn.acknowledged) {
       // Fallback 2. The CLI turned the turn away before it reached the
@@ -1000,7 +1012,12 @@ export class SessionRuntime {
     const owes = this.ledger.catchUpOwed || queued.length > 0;
     if (turn) {
       const prompts = promptsOf(turn);
-      this._reportTurn(itemsOf(prompts), new Error(`${this.runtime} stopped during an active turn`));
+      const stopped = new Error(`${this.runtime} stopped during an active turn`);
+      // A stop tears the transport down outside settle(); take any stream
+      // losses still on the lease so the terminal TurnInfo keeps them.
+      const loss = this.process?.takeEventLoss?.();
+      if (loss) Object.assign(stopped, eventLossFields(loss));
+      this._reportTurn(itemsOf(prompts), stopped);
       const delivered = this.ledger.published && !owes && this._sessionSurvives()
         ? this._deliveredPrompts(turn) : [];
       if (delivered.length > 0 && delivered.length === prompts.length) {

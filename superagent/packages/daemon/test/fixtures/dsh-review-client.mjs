@@ -6,6 +6,8 @@
 // lease, and answers each prompt with a completed turn. No DSH process exists.
 
 import { randomUUID } from 'node:crypto';
+import { DshEventStream, DSH_OVSA_NOTIFICATIONS } from '../../src/dsh-event-stream.mjs';
+import { ovsaPayload } from '../dsh-ovsa-fixture.mjs';
 
 export function createReviewDshClient({ running = false, reply = null } = {}) {
   let sessionSeq = 0;
@@ -45,6 +47,8 @@ export function createReviewDshClient({ running = false, reply = null } = {}) {
         releases: 0,
         opens: 0,
         resumes: [],
+        eventStream: new DshEventStream({ sessionId: `review-session-${sessionSeq}` }),
+        ovsaSeq: 0,
         async open() {
           lease.opens += 1;
           lease.state = 'open';
@@ -88,8 +92,17 @@ export function createReviewDshClient({ running = false, reply = null } = {}) {
           lease.releases += 1;
         },
         emit(event) {
-          const params = { sessionId: lease.sessionId, event };
-          for (const fn of [...lease.notifications]) fn({ method: 'session.event', params });
+          // S1 wire: dense OVSA seq and normalized payload; the lease tracker
+          // observes first, then the listener reduces the accepted event.
+          const type = event.type;
+          const seq = (lease.ovsaSeq += 1);
+          const params = {
+            sessionId: lease.sessionId, seq, sourceSeq: seq,
+            turnId: type === 'user/message' ? null : 1,
+            type, payload: ovsaPayload(type, event.data ?? event.payload ?? {}),
+          };
+          if (!lease.eventStream.observeEvent(params)) return;
+          for (const fn of [...lease.notifications]) fn({ method: DSH_OVSA_NOTIFICATIONS.event, params });
         },
       };
       client.leases.push(lease);

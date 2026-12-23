@@ -27,12 +27,13 @@ import {
 } from '../src/dsh-event-stream.mjs';
 import { applyDshTurnEvent, dshTurnOutcome, dshTurnState } from '../src/dsh-turn.mjs';
 import { WorkerExecutor } from '../src/worker-executor.mjs';
-import { classifyRuntimeFailure, isEventStreamLossText } from '../src/notices.mjs';
+import { classifyRuntimeFailure, isEventLoss } from '../src/notices.mjs';
 import { classifyWorkerFailure, refusedSetting } from '../src/worker-settings.mjs';
 import { classifyModelError } from '../src/runtime-catalog.mjs';
 import { localSocketPath } from '../src/platform/index.mjs';
 import { createDshClientFixture } from './dsh-client-fixture.mjs';
 import { ovsaPayload } from './dsh-ovsa-fixture.mjs';
+import { translateDshEvent } from '../src/dsh-plugin/events.mjs';
 
 const quiet = { debug() {}, info() {}, warn() {}, error() {}, child() { return this; } };
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -51,8 +52,10 @@ test('tracker: strict baseline treats a first event above seq 1 as a missing pre
   assert.equal(stream.expectedSeq, 4);
   assert.deepEqual(stream.pendingLost, [gapEvent(1, 2, 'unannounced')]);
   const error = dshEventsLostError(stream.takeEventsLost());
-  assert.equal(error.message, 'dsh event stream gap: seq 1..2');
-  assert.deepEqual(error.eventsLost, [gapEvent(1, 2, 'unannounced')]);
+  assert.equal(error.message, 'event stream gap: seq 1..2');
+  assert.equal(error.eventsLost, true);
+  assert.deepEqual(error.eventsLostRanges, [[1, 2]]);
+  assert.equal(error.code, 'EVENTS_LOST');
   assert.equal(stream.expectedSeq, 4, 'taking the losses does not rewind the stream');
 });
 
@@ -63,8 +66,9 @@ test('tracker: a leading gap explains its range and advances the expected seq', 
   assert.equal(stream.observeEvent({ seq: 2 }), true);
   assert.equal(stream.expectedSeq, 3);
   const error = dshEventsLostError(stream.takeEventsLost());
-  assert.equal(error.message, 'dsh event stream gap: seq 1..1');
-  assert.equal(error.eventsLost[0].reason, 'translate_failed');
+  assert.equal(error.message, 'event stream gap: seq 1..1');
+  assert.deepEqual(error.eventsOutOfOrder, []);
+  assert.equal(error.eventsLostEntries[0].reason, 'translate_failed');
 
   // A leading gap that starts above 1 leaves the prefix unannounced too.
   const second = new DshEventStream({ sessionId: 's2' });
@@ -74,7 +78,7 @@ test('tracker: a leading gap explains its range and advances the expected seq', 
     gapEvent(1, 1, 'unannounced'), gapEvent(2, 3, 'serialize_failed'),
   ]);
   assert.equal(dshEventsLostError(second.takeEventsLost()).message,
-    'dsh event stream gap: seq 1..3', 'adjacent ranges merge in the message');
+    'event stream gap: seq 1..3', 'adjacent ranges merge in the message');
 });
 
 test('tracker: continuity accepts dense events, records jumps and advances on gaps', () => {
@@ -136,7 +140,7 @@ test('tracker: duplicate and out-of-order events are recorded and withheld from 
     gapEvent(3, 3, 'unannounced'),
   ]);
   const error = dshEventsLostError(lost);
-  assert.match(error.message, /^dsh event stream gap: seq 3\.\.3; out of order: seq 2 \(expected 3\)$/);
+  assert.match(error.message, /^event stream gap: seq 3\.\.3; out of order: seq 2 \(expected 3\)$/);
 
   const onlyDisorder = new DshEventStream({ sessionId: 's2' });
   onlyDisorder.observeEvent({ seq: 3 }); // strict baseline: [1,2] lost, then 3
@@ -144,7 +148,7 @@ test('tracker: duplicate and out-of-order events are recorded and withheld from 
   onlyDisorder.observeEvent({ seq: 4 });
   assert.equal(onlyDisorder.observeEvent({ seq: 2 }), false);
   assert.equal(dshEventsLostError(onlyDisorder.takeEventsLost()).message,
-    'dsh event stream out of order: seq 2 (expected 5)');
+    'event stream out of order: seq 2 (expected 5)');
 });
 
 test('tracker: a late gap is an inconsistency but never moves the stream backwards', () => {
@@ -157,7 +161,7 @@ test('tracker: a late gap is an inconsistency but never moves the stream backwar
     { kind: 'out-of-order', seq: 2, expected: 5, reason: 'stale_gap' },
   ]);
   assert.equal(dshEventsLostError([{ kind: 'out-of-order', seq: 2, expected: 5 }]).message,
-    'dsh event stream out of order: seq 2 (expected 5)');
+    'event stream out of order: seq 2 (expected 5)');
 });
 
 test('tracker: malformed gaps/events are protocol losses, not crashes', () => {
@@ -171,18 +175,75 @@ test('tracker: malformed gaps/events are protocol losses, not crashes', () => {
     const stream = new DshEventStream({ sessionId: 's1' });
     stream.observeGap(bad);
     assert.equal(stream.expectedSeq, 1, 'a malformed gap cannot advance the stream');
-    assert.deepEqual(stream.takeEventsLost(), [{ kind: 'gap', fromSeq: 1, toSeq: 1, reason: 'invalid_gap' }]);
+    // A malformed gap is its own loss, never a phantom missing range: seq 1 is
+    // still expected and accepted below.
+    assert.deepEqual(stream.takeEventsLost(), [{ kind: 'invalid-gap', expected: 1, reason: 'invalid_gap' }]);
     // The next valid event is still accepted against the unchanged expectation.
     assert.equal(stream.observeEvent({ seq: 1 }), true);
   }
   const stream = new DshEventStream({ sessionId: 's1' });
   assert.equal(stream.observeEvent({ seq: null }), false, 'an event without a usable seq is withheld');
-  assert.deepEqual(stream.takeEventsLost(), [{ kind: 'gap', fromSeq: 1, toSeq: 1, reason: 'invalid_event' }]);
+  assert.deepEqual(stream.takeEventsLost(), [{ kind: 'invalid-event', expected: 1, reason: 'invalid_event' }]);
+  assert.equal(stream.observeEvent({ seq: 1 }), true, 'the valid seq 1 is not a phantom gap');
+  assert.equal(stream.expectedSeq, 2);
+  const invalidError = dshEventsLostError([{ kind: 'invalid-event', expected: 1, reason: 'invalid_event' }]);
+  assert.equal(invalidError.message, 'event stream out of order: seq invalid (expected 1)');
+  assert.equal(invalidError.code, 'EVENTS_OUT_OF_ORDER');
 
   // A gap with an unknown reason is still lost data, never a protocol failure.
   const unknown = new DshEventStream({ sessionId: 's1' });
   unknown.observeGap({ fromSeq: 1, toSeq: 1, reason: 'future_reason' });
   assert.equal(unknown.takeEventsLost()[0].reason, 'future_reason');
+});
+
+test('tracker: MAX_SAFE_INTEGER seq/gap is an invalid loss, never an unsafe expected cursor', () => {
+  const stream = new DshEventStream({ sessionId: 's1' });
+  assert.equal(stream.observeEvent({ seq: Number.MAX_SAFE_INTEGER }), false);
+  assert.equal(stream.expectedSeq, 1, 'the expected cursor stays a safe integer');
+  assert.deepEqual(stream.takeEventsLost(), [{ kind: 'invalid-event', expected: 1, reason: 'invalid_event' }]);
+  assert.equal(stream.observeEvent({ seq: 1 }), true, 'a valid first event is still accepted');
+  const gap = new DshEventStream({ sessionId: 's2' });
+  gap.observeGap({ fromSeq: 1, toSeq: Number.MAX_SAFE_INTEGER, reason: 'oversized' });
+  assert.equal(gap.expectedSeq, 1);
+  assert.deepEqual(gap.takeEventsLost(), [{ kind: 'invalid-gap', expected: 1, reason: 'invalid_gap' }]);
+});
+
+test('tracker: malformed/unknown loss entries fail closed instead of rendering nothing', () => {
+  for (const bad of [
+    [{ kind: 'gap', fromSeq: 0, toSeq: 2 }],
+    [{ kind: 'gap', fromSeq: 4, toSeq: 2 }],
+    [{ kind: 'unknown' }],
+  ]) {
+    const error = dshEventsLostError(bad);
+    assert.ok(error, JSON.stringify(bad));
+    assert.equal(error.eventsLost, true);
+    assert.equal(error.code, 'EVENTS_LOST');
+    assert.equal(error.message, 'event stream loss: unrecognized loss entry');
+  }
+  const malformedDisorder = dshEventsLostError([{ kind: 'out-of-order' }]);
+  assert.equal(malformedDisorder.eventsLost, true);
+  assert.equal(malformedDisorder.code, 'EVENTS_OUT_OF_ORDER');
+  assert.match(malformedDisorder.message, /seq invalid \(expected unknown\)/);
+});
+
+test('tracker: accepted events wait for a consumer and unconsumed ones are losses', () => {
+  const stream = new DshEventStream({ sessionId: 's1' });
+  stream.observeEvent({ seq: 1, payload: { text: 'a' } });
+  stream.observeEvent({ seq: 2, payload: { text: 'b' } });
+  assert.deepEqual(stream.takePendingEvents().map((item) => item.seq), [1, 2]);
+  assert.deepEqual(stream.takePendingEvents(), [], 'draining clears the buffer');
+  assert.equal(stream.consumeEvent(1), undefined, 'consuming an already drained seq is harmless');
+
+  stream.observeEvent({ seq: 3, payload: {} });
+  stream.consumeEvent(3);
+  assert.equal(stream.failPendingEvents(), 0, 'a consumed event is not a loss');
+
+  stream.observeEvent({ seq: 4, payload: {} });
+  assert.equal(stream.failPendingEvents(), 1, 'an unconsumed event is a processing loss');
+  const error = dshEventsLostError(stream.takeEventsLost());
+  assert.equal(error.message, 'event stream gap: seq 4..4');
+  assert.deepEqual(error.eventsLostRanges, [[4, 4]]);
+  assert.equal(error.eventsLostEntries[0].reason, 'processing_failed');
 });
 
 test('tracker: pending losses between turns are adopted by the next turn and fail it once', () => {
@@ -228,10 +289,14 @@ test('tracker: error wording merges ranges ascending and reports duplicates besi
     { kind: 'gap', fromSeq: 4, toSeq: 6, reason: 'translate_failed' },
     { kind: 'out-of-order', seq: 2, expected: 8 },
   ]);
-  assert.equal(error.message, 'dsh event stream gap: seq 3..6, 9..9; out of order: seq 2 (expected 8)');
-  assert.equal(error.eventsLost.length, 5, 'the raw entries stay available on the error');
+  assert.equal(error.message, 'event stream gap: seq 3..6, 9..9; out of order: seq 2 (expected 8)');
+  assert.equal(error.eventsLostEntries.length, 5, 'the raw entries stay available on the error');
   assert.equal(dshEventsLostError([]), null);
-  assert.equal(dshEventsLostError([{ kind: 'unknown' }]), null, 'an unrecognized entry alone reports nothing');
+  const unknown = dshEventsLostError([{ kind: 'unknown' }]);
+  assert.ok(unknown, 'a non-empty loss list never fails open to null');
+  assert.equal(unknown.message, 'event stream loss: unrecognized loss entry');
+  assert.equal(unknown.eventsLost, true);
+  assert.equal(unknown.code, 'EVENTS_LOST');
 });
 
 test('tracker: a listener processing failure marks its seq lost so the turn fails', () => {
@@ -239,8 +304,9 @@ test('tracker: a listener processing failure marks its seq lost so the turn fail
   stream.observeEvent({ seq: 1 });
   stream.recordProcessingFailure(1);
   const error = dshEventsLostError(stream.takeEventsLost());
-  assert.equal(error.message, 'dsh event stream gap: seq 1..1');
-  assert.equal(error.eventsLost[0].reason, 'processing_failed');
+  assert.equal(error.message, 'event stream gap: seq 1..1');
+  assert.equal(error.eventsLostEntries[0].reason, 'processing_failed');
+  assert.deepEqual(error.eventsLostRanges, [[1, 1]]);
 });
 
 // ---------------------------------------------------------------------------
@@ -614,64 +680,71 @@ async function runFakeWorkerGap(t, env) {
   return executor.start({ task, prompt: 'do the work', authority: 'tok' }).done;
 }
 
-test('gap wording is neither recoverable nor a model failure (no fallback/retry)', () => {
+test('structured loss is never recoverable, transient, refused or a model failure', () => {
   // Every seq that collides with a number a failure classifier reads as an
   // HTTP status, quota code or provider code (402 quota, 429/5xx transient,
-  // 3003/3083 gateway). The raw seq is embedded in the gap text by contract,
-  // so classification must key on the gap prefix, never on those digits.
-  const messages = [
-    'dsh event stream gap: seq 2..2',
-    'dsh event stream out of order: seq 2 (expected 3)',
-    'dsh event stream gap: seq 2..402',
-    'dsh event stream gap: seq 402..402',
-    'dsh event stream gap: seq 2..429',
-    'dsh event stream gap: seq 429..429',
-    'dsh event stream gap: seq 2..500',
-    'dsh event stream gap: seq 500..500',
-    'dsh event stream gap: seq 498..503',
-    'dsh event stream gap: seq 2..599',
-    'dsh event stream gap: seq 599..599',
-    'dsh event stream gap: seq 2..3003',
-    'dsh event stream gap: seq 3003..3003',
-    'dsh event stream gap: seq 2..3083',
-    'dsh event stream gap: seq 3083..3083',
-    'dsh event stream out of order: seq 402 (expected 403)',
-    'dsh event stream out of order: seq 429 (expected 430)',
-    'dsh event stream out of order: seq 500 (expected 499)',
-    'dsh event stream out of order: seq 599 (expected 598)',
-    'dsh event stream out of order: seq 3003 (expected 3004)',
-    'dsh event stream out of order: seq 3083 (expected 3084)',
-    'dsh event stream gap: seq 2..402; out of order: seq 429 (expected 403)',
+  // 3003/3083 gateway). Classification keys on the structured loss fields, so
+  // the sequence numbers in the human-readable message never matter.
+  const ranges = [
+    [2, 2], [2, 402], [402, 402], [2, 429], [429, 429], [2, 500], [500, 500],
+    [498, 503], [2, 599], [599, 599], [2, 3003], [3003, 3003], [2, 3083], [3083, 3083],
   ];
-  for (const message of messages) {
-    assert.equal(isEventStreamLossText(message), true, message);
-    assert.equal(isEventStreamLossText(new Error(message)), true, `Error object: ${message}`);
-    const failure = classifyRuntimeFailure(new Error(message));
-    assert.equal(failure.blocked, false, message);
-    assert.equal(failure.recoverable, false, `${message} must not trigger a model fallback`);
-    assert.deepEqual(classifyRuntimeFailure(message), { blocked: false, recoverable: false }, message);
-    assert.deepEqual(classifyWorkerFailure(message), { exhausted: false, recoverable: false }, message);
-    assert.deepEqual(classifyWorkerFailure(new Error(message)), { exhausted: false, recoverable: false }, `Error: ${message}`);
+  for (const range of ranges) {
+    const message = `wrapped: event stream gap: seq ${range[0]}..${range[1]}`;
+    const structured = Object.assign(new Error(message), {
+      eventsLost: true, eventsLostRanges: [range], eventsLostCode: 'EVENTS_LOST',
+    });
+    assert.equal(isEventLoss(structured), true, message);
+    assert.equal(isEventLoss(message, { eventsLost: true, eventsLostRanges: [range] }), true, message);
+    assert.equal(isEventLoss(message), false, 'text alone is never a loss marker');
+    assert.deepEqual(classifyRuntimeFailure(structured), { blocked: false, recoverable: false }, message);
+    assert.deepEqual(classifyRuntimeFailure(message, null, { eventsLost: true, eventsLostRanges: [range] }),
+      { blocked: false, recoverable: false }, message);
+    assert.deepEqual(classifyWorkerFailure(structured), { exhausted: false, recoverable: false }, message);
+    assert.deepEqual(classifyWorkerFailure(message, { eventsLost: true, eventsLostRanges: [range] }),
+      { exhausted: false, recoverable: false }, message);
+    assert.equal(refusedSetting(structured, { model: 'dsh', effort: 'seq' }), null, message);
+    assert.equal(refusedSetting(message, { model: 'dsh', effort: 'seq', eventsLost: true, eventsLostRanges: [range] }),
+      null, message);
+  }
+
+  // Out-of-order-only loss: empty range list + EVENTS_OUT_OF_ORDER still marks.
+  const disorder = Object.assign(new Error('WRAPPED out of order, retry after 429'), {
+    eventsLost: true, eventsLostRanges: [], eventsLostCode: 'EVENTS_OUT_OF_ORDER',
+  });
+  assert.equal(isEventLoss(disorder), true);
+  assert.deepEqual(classifyRuntimeFailure(disorder), { blocked: false, recoverable: false });
+  assert.deepEqual(classifyWorkerFailure(disorder), { exhausted: false, recoverable: false });
+  assert.equal(refusedSetting(disorder, { model: 'dsh', effort: 'seq' }), null);
+
+  // The neutral gap wording is not a model failure even as plain text.
+  for (const message of [
+    'event stream gap: seq 2..3003',
+    'event stream out of order: seq 3003 (expected 3004)',
+    'event stream gap: seq 2..402; out of order: seq 429 (expected 403)',
+  ]) {
     const modelError = classifyModelError(new Error(message));
     assert.equal(modelError.kind, null, message);
     assert.equal(modelError.retryable, false, message);
-    assert.equal(refusedSetting(message, { model: 'dsh', effort: 'seq' }), null, message);
-    assert.equal(refusedSetting(new Error(message), { model: 'dsh', effort: 'seq' }), null, `Error: ${message}`);
   }
 });
 
-test('the gap-prefix predicate and classification exemptions leave ordinary failures alone', () => {
-  // Not a gap message: the predicate must not match (and the classifier must
-  // keep reading status/quota digits for real provider failures).
+test('text alone never exempts a failure; real provider/quota failures classify as before', () => {
+  // A gap-looking string without structured fields is ordinary text: raw digits
+  // still classify (this is what forces structured markers instead of prose).
+  assert.deepEqual(classifyWorkerFailure('event stream gap: seq 2..402'),
+    { exhausted: true, recoverable: true });
+  assert.deepEqual(classifyRuntimeFailure(new Error('event stream gap: seq 2..3003')),
+    { blocked: false, recoverable: true });
   for (const message of [
     'HTTP 429 rate limited',
     'exit 1: 402 Insufficient Balance',
     'upstream returned 3003',
     'upstream returned 3083',
     'rate limited, retry after 429',
-    'a dsh event stream gap: seq 2..402 is quoted inside another error',
+    'a wrapped event stream gap: seq 2..402 is quoted inside another error',
   ]) {
-    assert.equal(isEventStreamLossText(message), false, message);
+    assert.equal(isEventLoss(message), false, message);
   }
   assert.deepEqual(classifyRuntimeFailure(new Error('HTTP 429 rate limited')),
     { blocked: false, recoverable: true });
@@ -692,24 +765,37 @@ test('the gap-prefix predicate and classification exemptions leave ordinary fail
   ), 'model');
 });
 
+test('the test fixture normalizes through the production wire translator', () => {
+  const samples = [
+    { type: 'user/message', data: { id: 'u1' } },
+    { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'hi' }, { type: 'reasoning', text: 'why' }] }, usage: { inputTokens: 2, outputTokens: 1 } } },
+    { type: 'tool/call', data: { callId: 'c1', name: 'mcp__core__read', arguments: '{"path":"a"}' } },
+    { type: 'tool/result', data: { message: { toolCallId: 'c1', isError: false, content: [{ type: 'text', text: 'out' }] } } },
+    { type: 'turn/end', data: { reason: { kind: 'aborted', error: { message: 'x' } } } },
+  ];
+  for (const sample of samples) {
+    assert.deepEqual(ovsaPayload(sample.type, sample.data), translateDshEvent(sample).payload, sample.type);
+  }
+  // Malformed DSH data fails like the wire fails, not like a lax local copy.
+  assert.throws(() => ovsaPayload('user/message', {}), /user\/message id/);
+  assert.equal(translateDshEvent({ type: 'error', data: { message: 'x' } }), null, 'error is reserved, not produced');
+  assert.deepEqual(ovsaPayload('error', { message: 'x' }), { message: 'x' }, 'the reserved type is built explicitly');
+});
+
 test('fake-dsh: a declared gap fails the worker turn as a non-transient eventsLost error', async (t) => {
   const result = await runFakeWorkerGap(t, { FAKE_DSH_GAP_ONCE: 'translate_failed' });
-  assert.equal(result.error, 'dsh event stream gap: seq 2..2');
+  assert.equal(result.error, 'event stream gap: seq 2..2');
   assert.equal(result.eventsLost, true);
   assert.equal(result.transient, false, 'a gap is not retried automatically');
   assert.equal(result.failure, undefined, 'a gap is not a model failure');
   assert.equal(result.truncated, false);
-  assert.deepEqual(result.eventsLostRanges, [
-    { kind: 'gap', fromSeq: 2, toSeq: 2, reason: 'translate_failed' },
-  ]);
+  assert.deepEqual(result.eventsLostRanges, [[2, 2]]);
 });
 
 test('fake-dsh: an unannounced jump is detected without a gap notification', async (t) => {
   const result = await runFakeWorkerGap(t, { FAKE_DSH_SKIP_ASSISTANT_ONCE: '1' });
-  assert.equal(result.error, 'dsh event stream gap: seq 2..2');
+  assert.equal(result.error, 'event stream gap: seq 2..2');
   assert.equal(result.eventsLost, true);
   assert.equal(result.transient, false);
-  assert.deepEqual(result.eventsLostRanges, [
-    { kind: 'gap', fromSeq: 2, toSeq: 2, reason: 'unannounced' },
-  ]);
+  assert.deepEqual(result.eventsLostRanges, [[2, 2]]);
 });

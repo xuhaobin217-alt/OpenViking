@@ -1040,8 +1040,8 @@ const assistant = (content, usage = null) => event('assistant/message', {
   reasoning: content.filter(block => block.type === 'reasoning').map(block => block.text).join('\n'),
   ...(usage ? { usage } : {}),
 });
-const turnEnd = (kind) => event('turn/end', { reason: { kind } });
-const usageStep = (usage) => event('assistant/message', { text: 'x', usage });
+const turnEnd = (kind) => event('turn/end', { reason: kind === 'error' ? { kind, error: { message: 'boom' } } : { kind } });
+const usageStep = (usage) => event('assistant/message', { text: 'x', reasoning: '', usage });
 
 describe('turn reducer (TR)', () => {
   it('TR1: the terminal verdict is one value from a closed vocabulary; a fork is not a verdict', () => {
@@ -1059,13 +1059,13 @@ describe('turn reducer (TR)', () => {
     assert.equal(dshTurnTerminal(forked).kind, 'error', 'without a verdict the outcome is an error, never a success');
   });
 
-  it('TR2: text is the last non-empty assistant text; reasoning accumulates', () => {
+  it('TR2: assistant texts accumulate; reasoning accumulates', () => {
     const turn = dshTurnState();
     applyDshTurnEvent(turn, assistant([{ type: 'text', text: 'first' }, { type: 'reasoning', text: 'r1' }]));
     applyDshTurnEvent(turn, assistant([{ type: 'tool_use', id: 'c1', name: 'mcp__core__x', input: '{}' }]));
     applyDshTurnEvent(turn, assistant([{ type: 'text', text: '' }, { type: 'reasoning', text: 'r2' }]));
     applyDshTurnEvent(turn, assistant([{ type: 'text', text: 'last' }]));
-    assert.equal(turn.text, 'last');
+    assert.equal(turn.text, 'first\nlast');
     assert.equal(turn.reasoning, 'r1\nr2');
   });
 

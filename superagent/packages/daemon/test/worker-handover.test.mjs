@@ -408,10 +408,11 @@ describe('worker runtime handover', () => {
       assert.equal(executor.turns.at(-1).task.id, task.id);
       executor.turns.at(-1).finish({
         text: '',
-        error: `dsh event stream gap: seq 2..${seq}`,
+        error: `event stream gap: seq 2..${seq}`,
         transient: false,
         eventsLost: true,
-        eventsLostRanges: [{ kind: 'gap', fromSeq: 2, toSeq: seq, reason: 'unannounced' }],
+        eventsLostRanges: [[2, seq]],
+        eventsLostCode: 'EVENTS_LOST',
       });
       await settle();
       assert.equal(executor.turns.length, taskTurns, `seq ${seq}: no automatic retry`);
@@ -420,6 +421,30 @@ describe('worker runtime handover', () => {
     }
     assert.equal(Boolean(settings.unavailable('codex')), false, 'a gap never marks the runtime unavailable');
     assert.equal(relayed.filter((item) => /state=failed/.test(item.text)).length, 4);
+  });
+
+  it('does not retry, move off or mark unavailable when a lost connection also lost events', async (t) => {
+    const { tasks, executor, settings, create, activities } = setup(t);
+    create('gap on a lost connection');
+    executor.turns.at(-1).finish({
+      text: '',
+      error: 'dsh connection lost: dsh exited (code 1, signal null)',
+      transient: false,
+      connectionLost: true,
+      eventsLost: true,
+      eventsLostRanges: [[2, 402]],
+      eventsLostCode: 'EVENTS_LOST',
+      cause: 'dsh exited (code 1, signal null)',
+    });
+    await settle();
+    assert.equal(executor.turns.length, 1, 'a gap is never retried, even with connectionLost');
+    assert.equal(tasks.handovers('t1').length, 0, 'it is not moved to another runtime');
+    assert.equal(tasks.get('t1').status, 'failed');
+    assert.equal(Boolean(settings.unavailable('codex')), false, 'the runtime is not quarantined');
+    const turn = activities.filter((entry) => entry.kind === 'task.turn_completed').at(-1);
+    assert.equal(turn.metadata.eventsLost, true, 'the task activity preserves the loss metadata');
+    assert.deepEqual(turn.metadata.eventsLostRanges, [[2, 402]]);
+    assert.equal(turn.metadata.eventsLostCode, 'EVENTS_LOST');
   });
 
   it('does not move one round back and forth between failing runtimes', async (t) => {

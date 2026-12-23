@@ -1608,17 +1608,29 @@ export class TaskManager {
         ...(result.usage ?? {}), task: taskId, round: task.round ?? 1,
         runtime: task.runtime, durationMs: this.now() - slot.startedAt,
         ...(result.truncated && !result.error ? { truncated: true } : {}),
+        // Preserve structured stream-loss metadata on the task activity, not
+        // just the rendered error string.
+        ...(result.eventsLost === true ? {
+          eventsLost: true,
+          eventsLostRanges: result.eventsLostRanges ?? [],
+          ...(result.eventsLostCode ? { eventsLostCode: result.eventsLostCode } : {}),
+          ...(result.eventsOutOfOrder?.length ? { eventsOutOfOrder: result.eventsOutOfOrder } : {}),
+        } : {}),
       },
     });
     // A runtime whose quota or usage limit ran out is out for every task for a
     // while (worker-settings.mjs), whether or not this turn reported first; a
     // failed turn goes on at once on another runtime, without retrying here.
-    const failure = result.error ? classifyWorkerFailure(result.error) : null;
+    const failure = result.error ? classifyWorkerFailure(result.error, result) : null;
     if (failure?.exhausted) this.runtimes?.markUnavailable?.(task.runtime, result.error);
     if (failed && failure.exhausted && this.moveOff(task, 'exhausted', result.error)) return;
     // The CLI refused a model or effort task_create asked for: the turn runs
     // again at once on the workers' setting, and the report says so.
-    const refused = failed && !failure.exhausted ? refusedSetting(result.error, { model: task.model, effort: task.effort }) : null;
+    const refused = failed && !failure.exhausted ? refusedSetting(result.error, {
+      model: task.model, effort: task.effort,
+      eventsLost: result.eventsLost === true, eventsLostRanges: result.eventsLostRanges,
+      eventsLostCode: result.eventsLostCode, eventsOutOfOrder: result.eventsOutOfOrder,
+    }) : null;
     if (refused && this.dropAsked(task, refused, result.error)) {
       this.setStatus(taskId, 'queued');
       this.request(taskId);

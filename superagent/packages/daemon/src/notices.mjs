@@ -9,26 +9,88 @@ import { classifyModelError, resolveRuntimeModelTarget } from './runtime-catalog
 // attempted within this window (prevents switch churn if the user moves back).
 export const MODEL_FALLBACK_COOLDOWN_MS = 5 * 60 * 1_000;
 
-// The daemon's own OVSA event-stream loss errors (`dshEventsLostError` in
-// dsh-event-stream.mjs) embed raw sequence numbers: `dsh event stream gap: seq
-// <ranges>` / `dsh event stream out of order: seq S (expected E)`. Failure
-// classifiers below read bare numeric tokens (402 quota, 429/5xx transient,
-// 3003/3083 gateway) out of error text, so a gap's seq 402/429/500/599/3003/
-// 3083 must not be mistaken for a provider or HTTP failure. Keep this the one
-// definition of the prefix; worker-settings and worker-executor import it.
-const EVENT_STREAM_LOSS = /^dsh event stream (?:gap: seq |out of order: seq )/;
+// Event-stream loss is a structured terminal failure, not a prose pattern.
+// `dshEventsLostError` (dsh-event-stream.mjs) marks its error with
+// `eventsLost: true` + `eventsLostRanges: [[from, to], …]` + a protocol code;
+// the engine carries those fields on TurnInfo and the worker result. Generic
+// failure classifiers key on the fields only: a message that merely looks like
+// a gap (or wraps it in another error) is ordinary text, and a loss whose
+// message is rewritten in any way stays a loss. Messages embed raw seq numbers
+// (402/429/500–599/3003/3083), which must never drive quota/retry/fallback.
+const EVENT_LOSS_CODES = new Set(['EVENTS_LOST', 'EVENTS_OUT_OF_ORDER']);
 
-/** Whether `message` (a string or Error) is the daemon's event-stream loss text. */
-export function isEventStreamLossText(message) {
-  const text = typeof message === 'string' ? message : String(message?.message ?? message ?? '');
-  return EVENT_STREAM_LOSS.test(text);
+function eventLossCode(value) {
+  return typeof value === 'string' && EVENT_LOSS_CODES.has(value) ? value : null;
 }
 
-export function classifyRuntimeFailure(error, modelError) {
+function normalizeRanges(value) {
+  if (!Array.isArray(value)) return null;
+  return value.map((range) => {
+    if (Array.isArray(range)) return [range[0], range[1]];
+    if (range && typeof range === 'object') return [range.fromSeq, range.toSeq];
+    return range;
+  });
+}
+
+function normalizeOutOfOrder(value) {
+  if (!Array.isArray(value)) return null;
+  return value.map((entry) => (entry && typeof entry === 'object' ? { ...entry } : entry));
+}
+
+/**
+ * Structured loss fields carried by `error` and/or its outcome `meta`. Returns
+ * null when neither carries a loss marker. Accepts the unified shape
+ * (`eventsLost: true` + `eventsLostRanges`) and the legacy error fields
+ * (`eventsLost: [...]` / `eventsLostRanges` / `code`), never message text.
+ */
+export function eventLossOf(error, meta = null) {
+  const sources = [error, meta].filter((value) => value && typeof value === 'object');
+  let marked = false;
+  let ranges = null;
+  let outOfOrder = null;
+  let code = null;
+  for (const source of sources) {
+    if (source.eventsLost === true || (Array.isArray(source.eventsLost) && source.eventsLost.length > 0)) marked = true;
+    const sourceRanges = normalizeRanges(source.eventsLostRanges);
+    if (sourceRanges !== null) {
+      marked = true;
+      if (ranges === null) ranges = sourceRanges;
+    }
+    const sourceOutOfOrder = normalizeOutOfOrder(source.eventsOutOfOrder);
+    if (sourceOutOfOrder !== null) {
+      marked = true;
+      if (outOfOrder === null) outOfOrder = sourceOutOfOrder;
+    }
+    const sourceCode = eventLossCode(source.eventsLostCode) ?? eventLossCode(source.code);
+    if (sourceCode) {
+      marked = true;
+      if (code === null) code = sourceCode;
+    }
+  }
+  if (!marked) return null;
+  return {
+    eventsLost: true,
+    ...(ranges !== null ? { eventsLostRanges: ranges } : { eventsLostRanges: [] }),
+    ...(outOfOrder !== null && outOfOrder.length > 0 ? { eventsOutOfOrder: outOfOrder } : {}),
+    ...(code !== null ? { eventsLostCode: code } : {}),
+  };
+}
+
+/** Whether `error` and/or `meta` marks a structured event-stream loss. */
+export function isEventLoss(error, meta = null) {
+  return eventLossOf(error, meta) !== null;
+}
+
+/** The fields to carry on a TurnInfo/worker result/error for a loss, or {}. */
+export function eventLossFields(error, meta = null) {
+  return eventLossOf(error, meta) ?? {};
+}
+
+export function classifyRuntimeFailure(error, modelError, meta = null) {
   const message = String(error?.message ?? error ?? '');
   // A stream gap is lost turn data, not a provider or transport fault: never
   // blocked and never recoverable, however its embedded seq looks.
-  if (isEventStreamLossText(message)) return { blocked: false, recoverable: false };
+  if (isEventLoss(error, meta)) return { blocked: false, recoverable: false };
   if (/\b(?:cancelled|canceled|abort|permission denied|unauthorized|forbidden|invalid api key|tool (?:error|failed)|business error)\b/i.test(message)) {
     return { blocked: true, recoverable: false };
   }
@@ -180,7 +242,7 @@ export class FailurePolicy {
     } catch (error) {
       this.logger.warn('model_fallback_failed', { error: safeError(error) });
     }
-    if (classifyRuntimeFailure(info.error, info.modelError).recoverable) {
+    if (classifyRuntimeFailure(info.error, info.modelError, info).recoverable) {
       await this.notifyRuntimeFailure(info);
       return false;
     }
@@ -251,20 +313,20 @@ export class FailurePolicy {
   // Backup failures cannot recurse, and a cooldown bounds repeated windows.
   // Only a configured backup (fallbackRuntime) is tried: there is none by
   // default, as switching spends another runtime's quota.
-  async tryModelFallback({ inboundSeqs, error, modelError }) {
+  async tryModelFallback(info) {
+    const { inboundSeqs, error, modelError } = info ?? {};
     const primaryRuntime = this.primaryRuntime;
     const backupRuntime = this.config.fallbackRuntime;
     if (!backupRuntime || this.isStopping() || primaryRuntime === backupRuntime
       || this.store.getCognitionState().runtime !== primaryRuntime) return false;
     // Transports also report sanitized strings. Only recognizable model/network
     // outages may activate a configurable route; tools, cancellation and denied
-    // credentials must not be retried through a different runtime.
-    const failure = classifyRuntimeFailure(error, modelError);
+    // credentials must not be retried through a different runtime. A structured
+    // loss is checked before text and never reaches the legacy Claude retry
+    // (which otherwise retries any non-blocked failure).
+    if (isEventLoss(error, info)) return false;
+    const failure = classifyRuntimeFailure(error, modelError, info);
     if (failure.blocked) return false;
-    // The legacy Claude fallback retries any non-blocked failure, so the
-    // classifier's recoverable:false alone would still switch on a gap. Data
-    // loss must never be replayed on another runtime.
-    if (isEventStreamLossText(error)) return false;
     const legacyClaude = !this.config.primaryRuntime && !this.config.initialModel && primaryRuntime === 'claude';
     if (!legacyClaude && !failure.recoverable) return false;
     if (this.fallbackInProgress) return false;
@@ -362,12 +424,16 @@ export class FailurePolicy {
     return true;
   }
 
-  async notifyRuntimeFailure({ inboundSeqs, error }) {
+  async notifyRuntimeFailure(info) {
+    const { inboundSeqs, error } = info ?? {};
     if (this.isStopping()) return;
     const seqs = Array.isArray(inboundSeqs) ? inboundSeqs : [];
     const seq = seqs.at(-1) ?? null;
     const inbound = seq === null || seq === undefined ? null : this.store.inboundBySeq(seq);
     const errorSummary = safeError(error);
+    // Carry structured loss fields into the failure activity too, not only the
+    // rendered summary, so operator-facing logs keep the loss shape.
+    const loss = eventLossOf(error, info) ?? {};
     const runtime = this.activeRuntime();
     if (this.runtimeFailureMutes.has(runtime)) {
       this.recordActivity('agent.failure_notice', {
@@ -375,7 +441,7 @@ export class FailurePolicy {
         status: 'MUTED',
         conversationKey: inbound?.conversationKey,
         inboundSeq: seq ?? undefined,
-        metadata: { notify: 'owner', runtime, reason: 'owner_already_notified_until_recovery' },
+        metadata: { notify: 'owner', runtime, reason: 'owner_already_notified_until_recovery', ...loss },
       });
       return;
     }
@@ -384,7 +450,7 @@ export class FailurePolicy {
       status: inbound ? 'NOTIFYING_OWNER' : 'NO_TARGET',
       conversationKey: inbound?.conversationKey,
       inboundSeq: seq ?? undefined,
-      metadata: { notify: 'owner' },
+      metadata: { notify: 'owner', ...loss },
     });
     if (!inbound) return;
     const notice = (`Runtime 处理失败，未向原用户暴露异常。${runtime ? `${runtime} ` : ''}恢复前，后续失败不再逐条通知。\n`
@@ -400,7 +466,7 @@ export class FailurePolicy {
         status: 'FAILED',
         conversationKey: inbound.conversationKey,
         inboundSeq: seq ?? undefined,
-        metadata: { notify: 'owner' },
+        metadata: { notify: 'owner', ...loss },
       });
     }
   }
@@ -422,12 +488,14 @@ export class FailurePolicy {
   // programmatically. Best effort: reply to the last inbound message of the
   // failed turn. A conversation gets this notice once; later failures there are
   // recorded as activity only until the runtime recovers.
-  async notifyTurnFailure({ inboundSeqs, error }) {
+  async notifyTurnFailure(info) {
+    const { inboundSeqs, error } = info ?? {};
     if (this.isStopping()) return;
     const seqs = Array.isArray(inboundSeqs) ? inboundSeqs : [];
     const seq = seqs.at(-1) ?? null;
     const inbound = seq === null || seq === undefined ? null : this.store.inboundBySeq(seq);
     const errorSummary = safeError(error);
+    const loss = eventLossOf(error, info) ?? {};
     // Mention bypass: an inbound of the failed turn that @-mentions the bot
     // always gets the notice. When the Connector does not know the bot's id,
     // any @-mention counts.
@@ -444,7 +512,7 @@ export class FailurePolicy {
         status: 'MUTED',
         conversationKey: inbound.conversationKey,
         inboundSeq: seq ?? undefined,
-        metadata: { reason: 'already_notified_until_recovery' },
+        metadata: { reason: 'already_notified_until_recovery', ...loss },
       });
       return;
     }
@@ -457,6 +525,7 @@ export class FailurePolicy {
       status: inbound?.replyRoute ? 'NOTIFYING' : 'NO_TARGET',
       conversationKey: inbound?.conversationKey,
       inboundSeq: seq ?? undefined,
+      ...(Object.keys(loss).length > 0 ? { metadata: { ...loss } } : {}),
     });
     if (!inbound?.replyRoute) return;
     const sent = await this.actions.replyToEvent(inbound, notice, 'failure-notice');

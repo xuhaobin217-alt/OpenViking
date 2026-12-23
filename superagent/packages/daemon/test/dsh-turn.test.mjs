@@ -131,7 +131,7 @@ test('unknown terminal kinds fail as errors with the kind in the message', () =>
   assert.match(terminal.error.message, /dsh turn ended: bogus/);
 });
 
-test('text is the last assistant message; usage is summed and an unreported cache reading voids the subset', () => {
+test('assistant texts accumulate; usage is summed and an unreported cache reading voids the subset', () => {
   const turn = dshTurnState();
   applyDshTurnEvent(turn, assistant('first', {
     reasoning: 'think', usage: { inputTokens: 10, cacheReadTokens: 4, outputTokens: 2 },
@@ -139,7 +139,7 @@ test('text is the last assistant message; usage is summed and an unreported cach
   applyDshTurnEvent(turn, assistant('final', {
     usage: { inputTokens: 1, outputTokens: 3, reasoningTokens: 7 },
   }));
-  assert.equal(turn.text, 'final');
+  assert.equal(turn.text, 'first\nfinal');
   assert.equal(turn.reasoning, 'think');
   // Input still includes the measured cache reads; the step without a cache
   // reading leaves the turn's cache subset unknown, so it is removed instead of
@@ -204,8 +204,10 @@ test('eventsLost overrides completed and max-tokens with an explicit gap error',
     assert.equal(outcome.terminal.kind, 'error', kind);
     assert.equal(outcome.truncated, false, `${kind} must not stay a truncated success`);
     assert.equal(outcome.failure, null, 'a gap is not a model failure to retry');
-    assert.equal(outcome.error.message, 'dsh event stream gap: seq 3..4, 9..9');
-    assert.deepEqual(outcome.error.eventsLost, lost);
+    assert.equal(outcome.error.message, 'event stream gap: seq 3..4, 9..9');
+    assert.equal(outcome.error.eventsLost, true);
+    assert.deepEqual(outcome.error.eventsLostRanges, [[3, 4], [9, 9]]);
+    assert.equal(outcome.error.code, 'EVENTS_LOST');
     assert.equal(outcome.text, 'partial', 'partial text may remain for diagnostics, never as success');
   }
 
@@ -216,7 +218,10 @@ test('eventsLost overrides completed and max-tokens with an explicit gap error',
     eventsLost: [{ kind: 'out-of-order', seq: 2, expected: 3 }],
   });
   assert.equal(outcome.terminal.kind, 'error');
-  assert.equal(outcome.error.message, 'dsh event stream out of order: seq 2 (expected 3)');
+  assert.equal(outcome.error.message, 'event stream out of order: seq 2 (expected 3)');
+  assert.equal(outcome.error.eventsLost, true);
+  assert.deepEqual(outcome.error.eventsLostRanges, []);
+  assert.equal(outcome.error.code, 'EVENTS_OUT_OF_ORDER');
 
   // No loss: the normal verdict is untouched.
   const clean = dshTurnState();
@@ -230,7 +235,32 @@ test('missing terminal evidence and a gap are reported together without losing t
     eventsLost: [{ kind: 'gap', fromSeq: 1, toSeq: 2, reason: 'unannounced' }],
   });
   assert.equal(outcome.terminal.kind, 'error');
-  assert.equal(outcome.error.message, 'dsh event stream gap: seq 1..2');
+  assert.equal(outcome.error.message, 'event stream gap: seq 1..2');
+});
+
+test('the reducer rejects unknown/malformed OVSA payloads instead of silently ignoring them', () => {
+  const turn = dshTurnState();
+  assert.throws(() => applyDshTurnEvent(turn, event('future/event', {})), /unknown OVSA event type/);
+  assert.throws(() => applyDshTurnEvent(turn, event('assistant/message', { text: 123, reasoning: {}, usage: 'bad' })), /payload\.text/);
+  assert.throws(() => applyDshTurnEvent(turn, event('assistant/message', { text: 'ok', reasoning: {} })), /payload\.reasoning/);
+  const noReasoning = dshTurnState();
+  applyDshTurnEvent(noReasoning, event('assistant/message', { text: 'only text' }));
+  assert.equal(noReasoning.text, 'only text');
+  assert.equal(noReasoning.reasoning, '');
+  assert.throws(() => applyDshTurnEvent(turn, event('assistant/message', {
+    text: 'ok', reasoning: '', usage: { inputTokens: 'bad' },
+  })), /usage\.inputTokens/);
+  assert.throws(() => applyDshTurnEvent(turn, event('user/message', {})), /payload\.id/);
+  assert.throws(() => applyDshTurnEvent(turn, event('tool/call', { id: 'c1', name: 'read' })), /payload\.input/);
+  assert.throws(() => applyDshTurnEvent(turn, event('tool/result', { id: 'c1', failed: 'no', output: 'x' })), /payload\.failed/);
+  assert.throws(() => applyDshTurnEvent(turn, event('turn/end', {})), /payload\.reason/);
+  assert.throws(() => applyDshTurnEvent(turn, event('turn/end', { reason: { kind: 'error', error: { status: 'bad' } } })), /status/);
+  assert.equal(turn.text, '', 'a rejected payload never partially reduces the turn');
+
+  // The reserved error type still validates what it carries and keeps its fallback.
+  const empty = applyDshTurnEvent(dshTurnState(), event('error', {}));
+  assert.deepEqual(empty, [{ type: 'error', message: 'dsh failed' }]);
+  assert.throws(() => applyDshTurnEvent(dshTurnState(), event('error', { message: 7 })), /error payload\.message/);
 });
 
 test('the wait loop requires every accepted input to be reported consumed', async () => {

@@ -12,7 +12,7 @@ import { DshSessionBook } from '../src/dsh-session-book.mjs';
 import { DshWorkerPool } from '../src/dsh-worker.mjs';
 import { Store } from '../src/store.mjs';
 import { applyDshTurnEvent, dshTurnOutcome, dshTurnState } from '../src/dsh-turn.mjs';
-import { checkProperty } from './fixtures/dsh-property-gen.mjs';
+import { checkProperty, dropOne } from './fixtures/dsh-property-gen.mjs';
 import { DshEventStream, DSH_OVSA_NOTIFICATIONS } from '../src/dsh-event-stream.mjs';
 import { ovsaPayload, toOvsaEvent } from './dsh-ovsa-fixture.mjs';
 
@@ -508,7 +508,10 @@ function turnCase(rng) {
     } else if (kind === 'error') {
       events.push({ type: 'error', data: { message: 'stream failed' } });
     } else {
-      events.push({ type: 'turn/end', data: { reason: { kind: rng.pick(['completed', 'max-tokens', 'aborted', 'error']) } } });
+      const terminalKind = rng.pick(['completed', 'max-tokens', 'aborted', 'error']);
+      events.push({ type: 'turn/end', data: { reason: terminalKind === 'error'
+        ? { kind: 'error', error: { message: 'provider error' } }
+        : { kind: terminalKind } } });
     }
   }
   return { events };
@@ -556,11 +559,12 @@ test('property: truncated iff the terminal verdict is max-tokens', async () => {
         assert.equal(turn.usage.cachedInputTokens, undefined,
           'one missing cache reading makes the whole turn cache subset unknown');
       }
-      // The last assistant message is the turn text (empty blocks do not erase it).
+      // Assistant texts accumulate across messages (empty blocks do not erase
+      // earlier ones; tool rounds keep both sides of the answer).
       const texts = events.filter((event) => event.type === 'assistant/message')
         .map((event) => event.data.message.content.filter((block) => block.type === 'text').map((block) => block.text).join('\n'))
         .filter((text) => text);
-      assert.equal(outcome.text, texts.at(-1) ?? '');
+      assert.equal(outcome.text, texts.join('\n'));
     },
   });
 });
