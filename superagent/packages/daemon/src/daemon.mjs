@@ -1,16 +1,7 @@
 // Copyright (c) 2026 Beijing Volcano Engine Technology Co., Ltd.
 // SPDX-License-Identifier: AGPL-3.0
 
-import { DshSessionClient } from './dsh-client.mjs';
-import { DshSessionBook } from './dsh-session-book.mjs';
-import { writeDshOverlay } from './dsh-profile.mjs';
-import {
-  DSH_DEFAULT_MODEL, DSH_PROFILE, dshLaunchArgs, parseDshModel, sanitizeDshEnv,
-} from './dsh-runtime.mjs';
-import { migrateDshSettings } from './dsh-settings-migrate.mjs';
-import { ensureDshSettingsApi } from './dsh-settings-api.mjs';
-import { agentCliCommands } from './agent-clis.mjs';
-import { agentToolEnv } from './actions/api.mjs';
+import { attachRuntimeHost } from './runtime-adapter-wiring.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -137,16 +128,10 @@ export class PersonalAgentDaemon {
     // A soul reload waiting for the router to be idle (reloadSoulWhenIdle).
     this.soulReload = null;
     this.soulStale = false;
-    // The instance's one native DSH connection (SPEC §1, §5.3). Built at startup,
-    // started on the first DSH lease (or at boot when DSH is the runtime), and
-    // stopped after the engine and the workers have released their leases.
-    this.dshClient = null;
-    this.dshStart = null;
-    // Whether this client's settings migration completed and was verified. A
-    // client that started but failed migration must re-run it on the next
-    // ensure, not be trusted because it is already running.
-    this.dshMigrated = false;
-    this.dshRestarts = 0;
+    // The runtime host facade (shared runtime process lifecycle, settings
+    // migration, session book). Runtime adapters attach their state to this
+    // instance; the daemon only drives the generic interface.
+    this.runtimeHost = attachRuntimeHost(this);
     this.workerExecutor = null;
   }
 
@@ -238,10 +223,10 @@ export class PersonalAgentDaemon {
 
   // The runtime this daemon opens with, resolved the way AgentRuntime.start
   // resolves it: a persisted runtime wins, otherwise the manifest's runtime or
-  // model selector. Used to start the DSH client only for an instance that
-  // actually runs DSH now; another runtime must not launch a DSH process, and
-  // a later switch into DSH starts it on the first lease (workers do the same
-  // on their first DSH turn through `ensureClient`).
+  // model selector. A runtime host starts its shared process at boot only for
+  // an instance that actually runs that runtime now; another runtime must not
+  // launch it, and a later switch starts it on the first lease (workers do the
+  // same on their first turn through `ensureClient`).
   bootRuntime() {
     if (this.store?.hasCognitionRuntime?.()) return this.store.getCognitionState().runtime;
     const initial = String(this.config.initialModel || '').trim();
@@ -250,83 +235,6 @@ export class PersonalAgentDaemon {
     }
     const selector = initial || (this.config.primaryRuntime ? `${this.config.primaryRuntime}:` : '');
     return resolveRuntimeModelTarget(selector).runtime;
-  }
-
-  // The launch of the one DSH process an instance has (SPEC §5.4): the overlay
-  // this module's single source writes, the instance's private DSH roots, and a
-  // sanitized environment. No authority or router/task variable may reach it.
-  createDshClient() {
-    const patchPath = writeDshOverlay({ dataDir: this.config.dataDir });
-    const env = sanitizeDshEnv(process.env, {
-      ...this.config,
-      profile: this.config.connectors?.includes('lark') ? this.config.profile : '',
-      actions: agentToolEnv(this.config, ''),
-      cliBins: agentCliCommands(this.config).map(({ bin }) => bin),
-    });
-    for (const key of Object.keys(env)) if (/^PERSONAL_AGENT_/i.test(key)) delete env[key];
-    // Process-level defaults; each session selects its own route before its
-    // first turn (SPEC §5.1), so this only has to be a servable route.
-    const { provider, model } = parseDshModel(DSH_DEFAULT_MODEL);
-    return new DshSessionClient({
-      launch: {
-        bin: this.config.dshBin || 'dsh',
-        args: dshLaunchArgs({ profile: DSH_PROFILE, patchPath }),
-        cwd: this.config.workspace,
-        env,
-      },
-      handshake: { cwd: this.config.workspace, provider, model },
-      logger: this.logger.child({ component: 'dsh' }),
-      timeouts: { startTimeoutMs: this.config.dshStartTimeoutMs ?? 30_000 },
-      recycleSealedSessions: this.config.dshRecycleSealedSessions,
-    });
-  }
-
-  // Start the shared client once and, still before the first lease, migrate the
-  // instance's model routes into the sdk-preset profile (SPEC §5.9). The boot
-  // path and the engine's first lease share one start.
-  async ensureSettingsEndpoint() {
-    this.dshSettingsApi = await ensureDshSettingsApi({
-      current: this.dshSettingsApi, client: this.dshClient, config: this.config,
-      logger: this.logger.child({ component: 'dsh-settings-api' }),
-    });
-    return this.dshSettingsApi;
-  }
-
-  async ensureDshClient() {
-    if (this.shuttingDown) throw new Error('daemon is stopping');
-    this.dshClient ??= this.createDshClient();
-    if (this.dshClient.running && this.dshMigrated) {
-      // A previous endpoint start may have failed after the client came up;
-      // retry it here instead of leaving `ovsa dsh model` permanently blind.
-      if (!this.dshSettingsApi || this.dshSettingsApi.closed) await this.ensureSettingsEndpoint();
-      return this.dshClient;
-    }
-    this.dshStart ??= (async () => {
-      if (!this.dshClient.running) await this.dshClient.start();
-      if (!this.dshMigrated) {
-        const migration = await migrateDshSettings({
-          client: this.dshClient, config: this.config,
-          logger: this.logger.child({ component: 'dsh-settings' }),
-        });
-        this.logger.info('dsh_settings_migrate', {
-          status: migration.status, wrote: migration.wrote, missing: migration.missing,
-        });
-        // Only a verified migration (or no migration to do) marks the client
-        // ready for work; a failure keeps the pending record for the next
-        // ensure, including one in this same process.
-        this.dshMigrated = true;
-      }
-      // `ovsa dsh model` reaches this daemon over a loopback endpoint, so the
-      // CLI writes through the same DSH connection the sessions use (D7: only
-      // an absent daemon falls back to a one-off DSH).
-      // The endpoint lives as long as the daemon, not one DSH process: a
-      // crashed DSH restarts on the same client, and a replaced client gets a
-      // fresh endpoint. Closing it on connection loss would send the CLI to a
-      // one-off DSH that writes a document this instance never reads.
-      await this.ensureSettingsEndpoint();
-      return this.dshClient;
-    })().finally(() => { this.dshStart = null; });
-    return this.dshStart;
   }
 
   async start() {
@@ -487,49 +395,12 @@ export class PersonalAgentDaemon {
         logger: this.logger.child({ component: 'action-api' }),
       });
 
-      // The instance's one DSH connection. It is built here so the engine and
-      // the workers can be handed it, started before `agentRuntime.start()` in
-      // an instance that boots on DSH (that first start opens the router
-      // session), and otherwise on the first DSH lease or worker turn.
-      this.dshClient = this.createDshClient();
-      // One session book for the router and every worker task: the router's
-      // lease, each task's lease and the durable session ledger behind them
-      // share one owner fence.
-      this.dshSessions = new DshSessionBook({
-        client: this.dshClient,
-        store: this.store,
-        logger: this.logger.child({ component: 'dsh-sessions' }),
-      });
-      // The client answers the server's own requests with a refusal; only the
-      // fact is recorded, never the request's contents.
-      this.dshClient.onServerRequest((frame) => {
-        this.logger.info('dsh_server_request_declined', { method: frame.method });
-      });
-      // A process the daemon did not stop is restarted once (SPEC §5.3): the
-      // engine and the workers rebuild their sessions on the new process. A
-      // second loss stays down until the daemon restarts, rather than looping.
-      this.dshClient.onConnectionLost((error) => {
-        if (this.shuttingDown) return;
-        if (this.dshRestarts >= 1) {
-          this.logger.error('dsh_client_lost_not_restarted', { error: safeError(error) });
-          return;
-        }
-        this.dshRestarts += 1;
-        this.logger.warn('dsh_client_lost_restarting_once', { error: safeError(error) });
-        void this.ensureDshClient().catch((restartError) => {
-          this.logger.error('dsh_client_restart_failed', { error: safeError(restartError) });
-        });
-      });
-      if (this.bootRuntime() === 'dsh') {
-        await this.ensureDshClient();
-      }
+      // Attach runtime host adapters (shared process clients, session books,
+      // boot-time starts) before the engine and workers take their leases.
+      await this.runtimeHost.start();
 
       this.agentRuntime = new AgentRuntime(this.config, this.store, this.logger.child({ component: 'agent-runtime' }), {
-        // The runtime's DSH backend takes its sessions as leases on this client
-        // (SPEC §5.3); the factory starts it first when it is still stopped.
-        dshClient: this.dshClient,
-        dshClientReady: () => this.ensureDshClient(),
-        dshSessions: this.dshSessions,
+        ...this.runtimeHost.agentRuntimeOptions(),
         // A turn that ended leaves no OnIt behind, whatever it delivered, and
         // no repeated calls counted toward the loop breaker.
         onTurnFailed: (info) => {
@@ -630,12 +501,7 @@ export class PersonalAgentDaemon {
           },
           onAgentSession: (runtime, sessionId) => this.agentInformation.track(runtime, 'worker', sessionId),
           onAgentUsage: (runtime, usage) => this.agentInformation.record(runtime, 'worker', usage),
-          dshClient: this.dshClient,
-          // A worker-only instance starts the shared client on its first DSH
-          // task turn (the matrix router is on another runtime, so boot above
-          // did not start it); every worker shares that one client.
-          ensureClient: () => this.ensureDshClient(),
-          sessionBook: this.dshSessions,
+          ...this.runtimeHost.workerOptions(),
         });
         this.workerExecutor = executor;
         // What workers run on, apart from the router.
@@ -650,7 +516,7 @@ export class PersonalAgentDaemon {
           reservedSlots: this.config.workerReservedSlots,
           executor,
           inbox: this.inbox,
-          sessionBook: this.dshSessions,
+          ...this.runtimeHost.taskOptions(),
           lineFor: (row) => {
             const event = this.store.inboundBySeq(row.seq);
             return formatInboundLine(event, null, {
@@ -1316,9 +1182,8 @@ export class PersonalAgentDaemon {
       // Workers first, then the router's leases are already released by the
       // engine's stop: only then is it safe to take the shared process down.
       try { await this.workerExecutor?.close(); } catch (error) { this.logger.warn('worker_executor_close_failed', { error }); }
-      try { await this.dshSettingsApi?.close(); } catch (error) { this.logger.warn('dsh_settings_api_close_failed', { error }); }
-      try { await this.dshClient?.stop({ graceMs: 5_000 }); } catch (error) {
-        this.logger.warn('dsh_client_stop_failed', { error: safeError(error) });
+      try { await this.runtimeHost?.close(); } catch (error) {
+        this.logger.warn('runtime_host_close_failed', { error: safeError(error) });
       }
       try { await stopActionApi(this.actionApi); } catch (error) {
         this.logger.warn('action_api_stop_failed', { error });

@@ -1,8 +1,8 @@
 // Copyright (c) 2026 Beijing Volcano Engine Technology Co., Ltd.
 // SPDX-License-Identifier: AGPL-3.0
 
-import { createDshDriver, DshLeaseTransport } from './runtime/drivers/dsh.mjs';
 import { RUNTIME_IDS, getRuntimeDefinition } from './runtime-catalog.mjs';
+import { RUNTIME_ADAPTER_DRIVERS, runtimeAdapterFactoryOptions } from './runtime-adapter-wiring.mjs';
 import { SessionRuntime } from './runtime/engine.mjs';
 import { createAgyDriver } from './runtime/drivers/agy.mjs';
 import { createClaudeDriver } from './runtime/drivers/claude.mjs';
@@ -20,8 +20,9 @@ import { createTraexDriver } from './runtime/drivers/traex.mjs';
 export function createRuntimeFactories(config, store, logger, overrides = {}) {
   const definitions = RUNTIME_IDS.map(getRuntimeDefinition);
   // The runtimes on the shared engine (runtime/engine.mjs): one driver each.
+  // Drivers contributed by runtime adapters come from the adapter registry.
   const drivers = {
-    dsh: createDshDriver,
+    ...RUNTIME_ADAPTER_DRIVERS,
     opencode: createOpencodeDriver,
     agy: createAgyDriver,
     claude: createClaudeDriver,
@@ -39,18 +40,12 @@ export function createRuntimeFactories(config, store, logger, overrides = {}) {
     return [definition.id, (backendOptions, runtimeConfig = config) => {
       const runtimeLogger = logger.child({ component: definition.id });
       const createDriver = drivers[definition.id];
+      const adapterOptions = runtimeAdapterFactoryOptions({ definition, backendOptions, runtimeConfig, overrides });
       return new SessionRuntime(runtimeConfig, store, runtimeLogger, {
         ...backendOptions,
         onAgentSession: overrides.onAgentSession,
         onAgentUsage: overrides.onAgentUsage,
-        ...(definition.id === 'dsh' && !backendOptions.startTimeoutMs && runtimeConfig.dshStartTimeoutMs
-          ? { startTimeoutMs: runtimeConfig.dshStartTimeoutMs } : {}),
-        // DSH runs each session as a lease on the instance's shared native
-        // client, which starts (and migrates its routes) before the first bind;
-        // every other runtime keeps the default per-session process.
-        ...(definition.id === 'dsh' && overrides.dshClient
-          ? { createTransport: () => new DshLeaseTransport(overrides.dshClient, overrides.dshClientReady, overrides.dshSessions) }
-          : {}),
+        ...adapterOptions,
       }, createDriver);
     }];
   }));

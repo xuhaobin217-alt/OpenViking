@@ -83,6 +83,50 @@ export function dshSkillDirectories({
   return choices.filter(id => enabled.has(id)).map(id => directories[id]);
 }
 
+// The environment fields the daemon config exposes for DSH. `helpers` are the
+// generic env readers (`enumEnv`, `intEnv`, `jsonStringArrayEnv`), passed in so
+// this module owns the DSH keys without importing the config module back.
+export function readDshConfigEnv(env, { enumEnv, intEnv, jsonStringArrayEnv }) {
+  const dshHomeMode = enumEnv('OV_SUPERAGENT_DSH_HOME_MODE', 'isolated', ['isolated', 'shared']);
+  const dshSkillRoots = jsonStringArrayEnv('OV_SUPERAGENT_DSH_SKILL_ROOTS', defaultDshSkillRoots(dshHomeMode));
+  const allowedSkillRoots = new Set(dshSkillRootChoices(dshHomeMode));
+  if (dshSkillRoots.some(root => !allowedSkillRoots.has(root)) || new Set(dshSkillRoots).size !== dshSkillRoots.length) {
+    throw new Error('OV_SUPERAGENT_DSH_SKILL_ROOTS contains an unknown or repeated root for the selected DSH mode');
+  }
+  return {
+    dshBin: env.DSH_BIN || 'dsh',
+    dshVersion: env.OV_SUPERAGENT_DSH_VERSION || null,
+    dshHomeMode,
+    dshSkillRoots: Object.freeze([...dshSkillRoots]),
+    // Model routes are DSH's own settings document, not a daemon setting and
+    // not a manifest field: DSH's own settings service is the only writer, and
+    // `ovsa dsh model` plus `/model` are the only callers. This is the effort a
+    // fresh instance starts with; the union is what DSH understands for a route
+    // (llm-pi-ai/src/catalog.ts).
+    dshEffort: enumEnv(
+      'OV_SUPERAGENT_DSH_EFFORT',
+      'high',
+      ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+    ),
+    // How long a start may take, measured from spawn to the end of the
+    // handshake. A dsh launched from source is two `node --import tsx` runs
+    // (the version probe and the process itself), and on a loaded machine that
+    // is seconds of wall time for work that is milliseconds when idle -- long
+    // enough to blow a 30 s bound while an unpack and a second instance start
+    // at the same time. A start that times out fails the daemon, so the bound
+    // is adjustable.
+    dshStartTimeoutMs: intEnv('OV_SUPERAGENT_DSH_START_TIMEOUT_MS', 30_000, { min: 1_000 }),
+    // Process recycling (SPEC §5.3, D3): once this many released sessions are
+    // still resident, the shared process is replaced at an idle boundary.
+    dshRecycleSealedSessions: intEnv('OV_SUPERAGENT_DSH_RECYCLE_SEALED_SESSIONS', 64, { min: 1, max: 10_000 }),
+    // DSH worker turns running at once: 0 (absent) leaves them to the
+    // scheduler's own slots, as for every other runtime; a positive value is an
+    // optional cap bounded at 16, the ceiling the 0.3.0 measurements support.
+    // dsh-worker.mjs clamps it again.
+    dshWorkerConcurrency: intEnv('OV_SUPERAGENT_DSH_WORKER_CONCURRENCY', 0, { min: 0, max: 16 }),
+  };
+}
+
 // The bind spec a DSH session is created with (SPEC §5.2): the role and owner
 export function dshBindSpec({ config = {}, role, owner, workspace, policy, authority }) {
   const skillDirs = dshSkillDirectories({

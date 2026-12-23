@@ -12,7 +12,7 @@ import { bundledDwsCli } from './dws-cli-bin.mjs';
 import { bundledLarkCli } from './lark-cli-bin.mjs';
 import { managedPiBin } from './pi-runtime.mjs';
 import { OV_SOUL_URI } from './conversation-policy.mjs';
-import { defaultDshSkillRoots, dshSkillRootChoices } from './dsh-config.mjs';
+import { readRuntimeConfigEnv } from './runtime-adapters.mjs';
 import { qoderConfigDirEnv, qoderDefaultCli } from './qoder-runtime.mjs';
 import { loadUsableWorkerProfiles } from './worker-profiles.mjs';
 import { RUNTIME_IDS } from './runtime-catalog.mjs';
@@ -294,12 +294,8 @@ export function getConfig() {
     throw new Error('OV_SUPERAGENT_WORKSPACE must not overlap OV_SUPERAGENT_DATA_DIR');
   }
   const qoderSite = enumEnv('OV_SUPERAGENT_QODER_SITE', 'cn', ['cn', 'global']);
-  const dshHomeMode = enumEnv('OV_SUPERAGENT_DSH_HOME_MODE', 'isolated', ['isolated', 'shared']);
-  const dshSkillRoots = jsonStringArrayEnv('OV_SUPERAGENT_DSH_SKILL_ROOTS', defaultDshSkillRoots(dshHomeMode));
-  const allowedDshSkillRoots = new Set(dshSkillRootChoices(dshHomeMode));
-  if (dshSkillRoots.some(root => !allowedDshSkillRoots.has(root)) || new Set(dshSkillRoots).size !== dshSkillRoots.length) {
-    throw new Error('OV_SUPERAGENT_DSH_SKILL_ROOTS contains an unknown or repeated root for the selected DSH mode');
-  }
+  // Runtime adapter environment fields (declared and read by each adapter).
+  const runtimeAdapterConfig = readRuntimeConfigEnv(process.env, { enumEnv, intEnv, jsonStringArrayEnv });
   const daemonProfile = (process.env.OV_SUPERAGENT_LARK_PROFILE ?? '').trim();
   const cliProfile = (process.env.LARKSUITE_CLI_PROFILE ?? '').trim();
   if (daemonProfile && cliProfile && daemonProfile !== cliProfile) {
@@ -403,36 +399,7 @@ export function getConfig() {
     ),
     deerflowEffort: enumEnv('OV_SUPERAGENT_DEERFLOW_EFFORT', '', ['', 'minimal', 'low', 'medium', 'high']),
     deerflowSubagents: boolEnv('OV_SUPERAGENT_DEERFLOW_SUBAGENTS', false),
-    dshBin: process.env.DSH_BIN || 'dsh',
-    dshVersion: process.env.OV_SUPERAGENT_DSH_VERSION || null,
-    dshHomeMode,
-    dshSkillRoots: Object.freeze([...dshSkillRoots]),
-    // Model routes are DSH's own settings document, not a daemon setting and not
-    // a manifest field: DSH's own settings service is the only writer, and
-    // `ovsa dsh model` plus `/model` are the only callers. This is the effort a
-    // fresh instance starts with; the union is what DSH understands for a route
-    // (llm-pi-ai/src/catalog.ts).
-    dshEffort: enumEnv(
-      'OV_SUPERAGENT_DSH_EFFORT',
-      'high',
-      ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
-    ),
-    // How long a start may take, measured from spawn to the end of the
-    // handshake. A dsh launched from source is two `node --import tsx` runs (the
-    // version probe and the process itself), and on a loaded machine that is
-    // seconds of wall time for work that is milliseconds when idle -- measured
-    // here at 0.4 s each on an idle host, and long enough to blow a 30 s bound
-    // while an unpack and a second instance start at the same time. A start that
-    // times out fails the daemon, so the bound is adjustable.
-    dshStartTimeoutMs: intEnv('OV_SUPERAGENT_DSH_START_TIMEOUT_MS', 30_000, { min: 1_000 }),
-    // Process recycling (SPEC §5.3, D3): once this many released sessions are
-    // still resident, the shared process is replaced at an idle boundary.
-    dshRecycleSealedSessions: intEnv('OV_SUPERAGENT_DSH_RECYCLE_SEALED_SESSIONS', 64, { min: 1, max: 10_000 }),
-    // DSH worker turns running at once: 0 (absent) leaves them to the scheduler's
-    // own slots, as for every other runtime; a positive value is an optional cap
-    // bounded at 16, the ceiling the 0.3.0 measurements support. dsh-worker.mjs
-    // clamps it again.
-    dshWorkerConcurrency: intEnv('OV_SUPERAGENT_DSH_WORKER_CONCURRENCY', 0, { min: 0, max: 16 }),
+    ...runtimeAdapterConfig,
     // Every backup, Codex included, keeps its own saved/configured model and
     // effort unless explicitly overridden (notices.mjs tryModelFallback).
     fallbackModel: process.env.FALLBACK_MODEL || '',

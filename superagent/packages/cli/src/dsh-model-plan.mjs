@@ -17,7 +17,7 @@ import { t } from './i18n.mjs';
 // `ovsa dsh model` only ever writes a DSH configuration, so it validates with
 // the rule the DSH path of `/model` applies — the wider one, which admits the
 // `+` a real dsh serves. Every other runtime keeps the narrower shared rule.
-import { DSH_MODEL_ID_PATTERN } from '../../daemon/src/runtime-catalog.mjs';
+import { DSH_MODEL_ID_PATTERN } from '../../daemon/src/dsh-runtime-descriptor.mjs';
 
 // The wire protocols DSH's llm-pi-ai adapter serves.
 export const PROTOCOLS = Object.freeze(['openai-completions', 'openai-responses', 'anthropic-messages']);

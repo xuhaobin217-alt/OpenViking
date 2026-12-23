@@ -1,6 +1,8 @@
 // Copyright (c) 2026 Beijing Volcano Engine Technology Co., Ltd.
 // SPDX-License-Identifier: AGPL-3.0
 
+import { RUNTIME_ADAPTER_DEFINITIONS, RUNTIME_ADAPTER_MODEL_ERROR_KINDS } from './runtime-adapters.mjs';
+
 function frozenStrings(values) {
   return Object.freeze([...values]);
 }
@@ -25,6 +27,8 @@ function runtimeDefinition({
   efforts = [],
   ovIsolation,
   capabilities,
+  modelIdPattern,
+  modelIdSymbols,
 }) {
   if (!OV_ISOLATION.includes(ovIsolation)) {
     throw new Error(`runtime ${id} must declare how it keeps its own OpenViking plugin out (ovIsolation: ${OV_ISOLATION.join(' | ')}); see docs/openviking-ownership.md`);
@@ -39,6 +43,9 @@ function runtimeDefinition({
     models: frozenStrings(models),
     efforts: frozenStrings(efforts),
     capabilities: Object.freeze({ ...capabilities }),
+    ...(modelIdPattern
+      ? { modelIdPattern, modelIdSymbols: frozenStrings(modelIdSymbols ?? []) }
+      : {}),
   });
 }
 
@@ -47,44 +54,33 @@ export const DEFAULT_RUNTIME_ID = 'codex';
 // The base model-id rule: what `/model` accepts by default and what a select
 // request may carry onto the wire.
 //
-// It is a character whitelist on purpose. A catalogue may report, and DSH may
-// serve, ids outside it (`a b`, `c#d`, non-ASCII); accepting them here would
-// widen every runtime's `/model` input, and a space or a `#` cannot be told
-// apart from a typo in a chat command. Those ids stay valid configuration --
-// nothing in this file rewrites or removes one -- and `/model` says so
-// explicitly instead of pretending they do not exist.
+// It is a character whitelist on purpose. A catalogue may report, and a
+// runtime may serve, ids outside it (`a b`, `c#d`, non-ASCII); accepting them
+// here would widen every runtime's `/model` input, and a space or a `#` cannot
+// be told apart from a typo in a chat command. Those ids stay valid
+// configuration -- nothing in this file rewrites or removes one -- and
+// `/model` says so explicitly instead of pretending they do not exist.
 //
 // The bound applies to the COMPLETE id (route/model), which is what `/model`
-// receives; a `dsh:`-style runtime qualifier names the runtime, is not part of
-// the id, and never counts against the bound.
+// receives; a runtime qualifier names the runtime, is not part of the id, and
+// never counts against the bound.
 export const MODEL_ID_PATTERN = /^[A-Za-z0-9._:\/\[\]-]{1,256}$/;
-
-// DSH is the one runtime with measured evidence that a route id may carry `+`
-// (a real dsh 0.2.2-rc.1 lists and selects `m+v1`). The decision is to keep the
-// original rule everywhere else and open `+` only on the path that needs it, so
-// `/model` and the select path ask `modelIdPattern(runtime)` instead of using
-// the base constant directly.
-export const DSH_MODEL_ID_PATTERN = /^[A-Za-z0-9._:@+\/\[\]-]{1,256}$/;
 
 // The one bound both rules share, read out of the pattern so a message can
 // never promise a different limit from the rule it describes.
 export const MODEL_ID_MAX_LENGTH = Number(/\{1,(\d+)\}/.exec(MODEL_ID_PATTERN.source)?.[1]) || 256;
 
 const MODEL_ID_SYMBOLS = Object.freeze(['.', '_', ':', '/', '[', ']', '-']);
-const DSH_MODEL_ID_SYMBOLS = Object.freeze(['.', '_', ':', '@', '+', '/', '[', ']', '-']);
-
-function isDshRuntime(runtimeOrAlias) {
-  return getRuntimeDefinition(runtimeOrAlias)?.id === 'dsh';
-}
 
 /**
- * The model-id rule for one runtime. DSH admits `+` on measured evidence; every
- * other runtime, and an unknown/omitted one, uses the base rule.
+ * The model-id rule for one runtime. A runtime whose adapter registered its
+ * own measured rule uses that; every other runtime, and an unknown/omitted
+ * one, uses the base rule.
  * @param {unknown} [runtimeOrAlias] - runtime id or alias.
  * @returns {RegExp} the rule `/model` and the select path apply.
  */
 export function modelIdPattern(runtimeOrAlias) {
-  return isDshRuntime(runtimeOrAlias) ? DSH_MODEL_ID_PATTERN : MODEL_ID_PATTERN;
+  return getRuntimeDefinition(runtimeOrAlias)?.modelIdPattern ?? MODEL_ID_PATTERN;
 }
 
 /**
@@ -95,7 +91,7 @@ export function modelIdPattern(runtimeOrAlias) {
  * @returns {readonly string[]}
  */
 export function modelIdSymbols(runtimeOrAlias) {
-  return isDshRuntime(runtimeOrAlias) ? DSH_MODEL_ID_SYMBOLS : MODEL_ID_SYMBOLS;
+  return getRuntimeDefinition(runtimeOrAlias)?.modelIdSymbols ?? MODEL_ID_SYMBOLS;
 }
 
 /**
@@ -216,41 +212,7 @@ export const RUNTIME_CATALOG = Object.freeze({
       agentTools: 'core',
     },
   }),
-  dsh: runtimeDefinition({
-    id: 'dsh',
-    // OpenViking SuperAgent gives DSH a private DSH_HOME (`<dataDir>/dsh/home`) and its own
-    // `--patch` overlay, so the runtime never reads the owner's `~/.dsh`
-    // plugins, skills or credentials. That is config-home isolation: the flags
-    // only select the profile and the patch file.
-    ovIsolation: 'config-home',
-    aliases: ['dsh', 'deepseek-harness'],
-    directAliases: ['dsh', 'deepseek-harness'],
-    // A bare `dsh` selector must resolve to a model the runtime can apply: an
-    // empty default made /runtime dsh stage "" and then fail the
-    // "target runtime did not apply the requested model" comparison.
-    defaultModel: 'deepseek-official/deepseek-flash',
-    canonicalDefault: 'dsh',
-    // The static list is what attributes a bare model to this runtime and what
-    // supplies the built-in production default. The live catalog comes from DSH
-    // itself (the bridge's `superagent/llm/models`) and also serves the operator's own
-    // routes (deepseek-chat and the like), so model selection is dynamic
-    // rather than limited to this list. Efforts are the union DSH understands;
-    // which of them a model offers is answered per model.
-    models: ['deepseek-official/deepseek-flash', 'deepseek-official/deepseek-v4-pro'],
-    efforts: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
-    capabilities: {
-      modelCatalog: 'dynamic', effortControl: 'selectable', activeInput: 'steer',
-      scopePolicy: 'any',
-      turnCancel: 'in-place', usage: 'reported', worker: true,
-      agentTools: 'core',
-      // A resumed DSH session closes the turn its log left open: synthetic tool
-      // results for calls whose outcome was never recorded, then a turn/end of
-      // reason 'interrupted' (dsh-session repair.ts, applied by agents.resume).
-      // Dropping the session would throw away the transcript that repair is
-      // for, and with it everything the turn had already read or written.
-      midTurnExit: 'resume',
-    },
-  }),
+  ...Object.fromEntries(RUNTIME_ADAPTER_DEFINITIONS.map((descriptor) => [descriptor.id, runtimeDefinition(descriptor)])),
   opencode: runtimeDefinition({
     id: 'opencode',
     ovIsolation: 'config-home',
@@ -415,8 +377,8 @@ export function getRuntimeDefinition(runtimeOrAlias) {
  * Whether a reported model is only the runtime's canonical default: the
  * manifest's runtime selector ("pi", "opencode"), which stands for "no model
  * chosen" and is not an id anyone can pick. A runtime whose own list serves that
- * name (DSH's deepseek-flash) has a real model and answers false, so
- * its default keeps being named as a model.
+ * name has a real model and answers false, so its default keeps being named as
+ * a model.
  * @param {unknown} runtimeOrAlias - runtime id or alias.
  * @param {unknown} model - the model a snapshot reports.
  * @returns {boolean}
@@ -460,8 +422,8 @@ export function resolveRouterModel(snapshot) {
 
 // undefined means discovery did not establish capabilities; `null` explicitly
 // disables the override for a model that has no effort control. `null` is the
-// only spelling of "no override": '' was one too, and it is not a DSH level, so
-// persisting it made the next process refuse to construct at all.
+// only spelling of "no override": '' was one too, and it is not a valid effort
+// level, so persisting it made the next process refuse to construct at all.
 export function compatibleModelEffort(entry, effort) {
   if (!entry || entry.effortsKnown === false || !Array.isArray(entry.efforts)) return undefined;
   if (!entry.efforts.length) return null;
@@ -485,7 +447,20 @@ export const MODEL_ERROR_KINDS = Object.freeze({
   EFFORT: 'effort',
 });
 
+// Adapter-registered wire codes name a MODEL_ERROR_KINDS key; map them once so
+// the classifier owns a single kind vocabulary.
+function adapterModelErrorCodes(kindNames) {
+  const mapped = {};
+  for (const [code, kindName] of Object.entries(kindNames)) {
+    const kind = MODEL_ERROR_KINDS[kindName];
+    if (!kind) throw new Error(`runtime adapter error code ${code} names an unknown model-error kind: ${kindName}`);
+    mapped[code] = kind;
+  }
+  return mapped;
+}
+
 const MODEL_ERROR_CODES = Object.freeze({
+  ...adapterModelErrorCodes(RUNTIME_ADAPTER_MODEL_ERROR_KINDS),
   'MODEL_UNAVAILABLE': MODEL_ERROR_KINDS.UNKNOWN_MODEL,
   'MODEL_NOT_FOUND': MODEL_ERROR_KINDS.UNKNOWN_MODEL,
   'MODEL_UNKNOWN': MODEL_ERROR_KINDS.UNKNOWN_MODEL,
@@ -521,8 +496,6 @@ const MODEL_ERROR_CODES = Object.freeze({
   'EAI_AGAIN': MODEL_ERROR_KINDS.TRANSIENT,
   'ENOTFOUND': MODEL_ERROR_KINDS.TRANSIENT,
   'UND_ERR_CONNECT_TIMEOUT': MODEL_ERROR_KINDS.TRANSIENT,
-  'DSH_RPC_TIMEOUT': MODEL_ERROR_KINDS.TRANSIENT,
-  'DSH_CONNECTION_LOST': MODEL_ERROR_KINDS.TRANSIENT,
 });
 
 function httpStatusOf(error) {
@@ -542,9 +515,9 @@ function httpStatusOf(error) {
 }
 
 // Only reached when nothing structured identifies the failure. Text matching is
-// the fallback the DSH adapter's -32603 initialization error needs, never the
-// primary signal, and the negative list keeps an outage or a rejected key from
-// reading as a missing model.
+// the fallback an adapter's unstructured -32603 initialization error needs,
+// never the primary signal, and the negative list keeps an outage or a rejected
+// key from reading as a missing model.
 const MODEL_UNAVAILABLE_TEXT = /\b(?:unknown|invalid|unsupported|unavailable) model\b|\bmodel\b[^\n]{0,180}\b(?:not found|does not exist|not available|not supported|is unavailable|may not exist)\b/i;
 const NOT_MODEL_UNAVAILABLE_TEXT = /\b(?:effort|thinking level|reasoning level|reasoning effort|authentication|unauthorized|forbidden|permission|credentials?|API key|network|connection|timed out|timeout|rate limited|too many requests|service (?:is )?unavailable|bad gateway|gateway)\b/i;
 
@@ -590,8 +563,8 @@ export function classifyModelError(error) {
   if (mapped) return result(mapped);
   const message = String(error.message ?? '');
   if (!message) return result(null);
-  // An unstructured -32603 from DSH's initialize names the model but carries no
-  // status; the negative list keeps outages and rejected keys out.
+  // An unstructured -32603 from a runtime's initialize names the model but
+  // carries no status; the negative list keeps outages and rejected keys out.
   if (NOT_MODEL_UNAVAILABLE_TEXT.test(message)) return result(null);
   if (MODEL_UNAVAILABLE_TEXT.test(message)) return result(MODEL_ERROR_KINDS.UNKNOWN_MODEL);
   return result(null);
@@ -602,8 +575,8 @@ export function isDirectRuntimeAlias(value) {
   return RUNTIME_IDS.some((id) => RUNTIME_CATALOG[id].directAliases.includes(raw));
 }
 
-// A runtime whose static models all live on one provider route (dsh and its
-// deepseek-official routes) reads a bare model name as a model of that route.
+// A runtime whose static models all live on one provider route reads a bare
+// model name as a model of that route.
 function staticProviderPrefix(definition) {
   const providers = [...new Set(definition.models
     .filter((id) => id.includes('/'))

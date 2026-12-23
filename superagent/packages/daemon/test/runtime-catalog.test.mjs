@@ -290,9 +290,17 @@ describe('runtime catalog', () => {
 });
 
 describe('runtime catalog dependency direction', () => {
-  it('keeps adapter constants in the catalog and concrete adapters out of command policy', () => {
+  it('keeps concrete adapters out of the catalog and command policy', () => {
     const source = (name) => fs.readFileSync(new URL(`../src/${name}`, import.meta.url), 'utf8');
-    assert.doesNotMatch(source('runtime-catalog.mjs'), /^\s*import\s|\sfrom\s+['"]/m);
+    // The catalog is a generic mechanism; runtime-specific descriptors enter it
+    // only through the adapter registry.
+    const catalogImports = [...source('runtime-catalog.mjs').matchAll(/from ['"]([^'"]+)['"]/g)].map((match) => match[1]);
+    assert.deepEqual(catalogImports, ['./runtime-adapters.mjs']);
+    assert.doesNotMatch(source('runtime-adapters.mjs'), /runtime\/drivers|from ['"]\.\/runtime\//);
+    // Generic modules keep the DSH literals behind the adapter boundary.
+    for (const generic of ['runtime-catalog.mjs', 'runtime-factory.mjs', 'config.mjs', 'agent-runtime.mjs', 'daemon.mjs']) {
+      assert.doesNotMatch(source(generic), /\bdsh\b|DSH_|Dsh/, generic);
+    }
     const commands = source('commands.mjs');
     const coordinator = source('agent-runtime.mjs');
     const compositionRoot = source('runtime-factory.mjs');
