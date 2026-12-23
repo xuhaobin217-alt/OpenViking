@@ -1,12 +1,14 @@
 // Copyright (c) 2026 Beijing Volcano Engine Technology Co., Ltd.
 // SPDX-License-Identifier: AGPL-3.0
 
-// The daemon's DSH session book: which session belongs to a scope and which
-// lease holds it. The durable part (`store.session_ledger`) changes only through
-// an owner claim, so a replaced runtime or a finished turn cannot write its
-// session back; the process part is the registry of live leases.
+// The daemon's DSH session book: which session belongs to a task scope and
+// which lease holds it. The durable part lives in the DSH adapter's own SQLite
+// ledger (`dsh-session-ledger.mjs`), never in the OVSA Core store: it changes
+// only through an owner claim, so a replaced runtime or a finished turn cannot
+// write its session back. The process part is the registry of live leases.
 
 import { randomUUID } from 'node:crypto';
+import { DshSessionLedger, dshSessionLedgerPath } from './dsh-session-ledger.mjs';
 
 const ROUTER_KEY = 'router';
 
@@ -27,15 +29,43 @@ function registryKey(scope, owner) {
 }
 
 export class DshSessionBook {
-// `store` absent means the book is process-only.
-  constructor({ client, store = null, logger = null } = {}) {
+  // No ledger path/store means the book is process-only. `store` is only used
+  // to derive the default ledger location beside the Core database (and as a
+  // close hook so the ledger shuts down with the store).
+  constructor({ client, store = null, ledger = null, ledgerPath = null, logger = null } = {}) {
     if (!client || typeof client.lease !== 'function') {
       throw new TypeError('a DSH session book needs a session client');
     }
     this.client = client;
-    this.store = store;
     this.logger = logger;
     this.entries = new Map();
+    this.ownsLedger = false;
+    if (ledger) {
+      this.ledger = ledger;
+    } else if (ledgerPath) {
+      this.ledger = new DshSessionLedger({ databasePath: ledgerPath, logger });
+      this.ownsLedger = true;
+    } else if (typeof store?.databasePath === 'string' && store.databasePath) {
+      const databasePath = dshSessionLedgerPath(store.databasePath);
+      this.ledger = new DshSessionLedger({
+        databasePath,
+        legacyDatabasePath: store.databasePath === ':memory:' ? null : store.databasePath,
+        logger,
+      });
+      this.ownsLedger = true;
+    } else {
+      this.ledger = null;
+    }
+    if (this.ownsLedger && typeof store?.onClose === 'function') {
+      store.onClose(() => this.closeLedger());
+    }
+  }
+
+  // Close the ledger this book owns. Live leases are released by their owners
+  // (or by the worker/executor shutdown); the store close hook calls this too.
+  closeLedger() {
+    if (!this.ownsLedger) return;
+    this.ledger?.close?.();
   }
 
 // must both keep a lease.
@@ -95,41 +125,41 @@ export class DshSessionBook {
   }
 
   taskSession(taskId) {
-    return this.store?.getScopedSession?.(taskScope(taskId).key) ?? null;
+    return this.ledger?.getScopedSession?.(taskScope(taskId).key) ?? null;
   }
 
 // writes fail the compare-and-set, so a stale turn cannot clear or replace a
   claimTask(taskId, owner) {
-    if (!this.store?.claimScopedSession) return null;
+    if (!this.ledger) return null;
     if (typeof owner !== 'string' || owner === '') return null;
     const scope = taskScope(taskId);
-    return this.store.claimScopedSession({
+    return this.ledger.claimScopedSession({
       scopeKey: scope.key, kind: scope.kind, taskId: scope.taskId, owner,
     });
   }
 
   publishTask(claim, { sessionId, runtime = 'dsh', policyHash = null, epoch = 0 }) {
-    if (!claim) return false;
-    return this.store.publishScopedSession(claim, {
+    if (!claim || !this.ledger) return false;
+    return this.ledger.publishScopedSession(claim, {
       sessionId, runtime, policyHash, epoch, sessionReady: true, syncedThroughSeq: 0,
     });
   }
 
 // A failed turn records nothing to resume; `stopped` never calls this.
   clearTask(claim) {
-    if (!claim) return false;
-    return this.store.clearScopedSession(claim);
+    if (!claim || !this.ledger) return false;
+    return this.ledger.clearScopedSession(claim);
   }
 
 // Undo a claim whose lease never ran: only the row this claim created is
   releaseTaskClaim(claim) {
-    if (!claim?.created) return false;
-    return this.store?.deleteOwnedScopedSession?.({ scopeKey: claim.scopeKey, owner: claim.owner }) ?? false;
+    if (!claim?.created || !this.ledger) return false;
+    return this.ledger.deleteOwnedScopedSession({ scopeKey: claim.scopeKey, owner: claim.owner });
   }
 
 // runtime: its dsh session must not be resumed if it ever comes back.
   forgetTask(taskId) {
-    return this.store?.deleteScopedSession?.(taskScope(taskId).key) ?? false;
+    return this.ledger?.deleteScopedSession(taskScope(taskId).key) ?? false;
   }
 
   // A task's fixed Worker policy changed: the session recorded under the old

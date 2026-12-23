@@ -9,6 +9,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { SessionLease } from '../src/dsh-client.mjs';
 import { DshSessionBook } from '../src/dsh-session-book.mjs';
+import { DshSessionLedger } from '../src/dsh-session-ledger.mjs';
 import { DshWorkerPool } from '../src/dsh-worker.mjs';
 import { Store } from '../src/store.mjs';
 import { applyDshTurnEvent, dshTurnOutcome, dshTurnState } from '../src/dsh-turn.mjs';
@@ -216,7 +217,9 @@ test('property: only the current ledger owner can change a scope', async () => {
     gen: ledgerCase,
     shrink: ledgerShrink,
     async check({ ops }) {
-      const store = new Store(':memory:', quiet);
+      // Task-scope owner compare-and-set lives in the DSH adapter's own ledger,
+      // not in the Core store.
+      const ledger = new DshSessionLedger({ databasePath: ':memory:' });
       try {
         const scope = { scopeKey: CLAIM, kind: 'task', taskId: 't1' };
         const model = { owner: null, generation: 0, sessionId: null, ready: false, synced: 0 };
@@ -224,7 +227,7 @@ test('property: only the current ledger owner can change a scope', async () => {
         for (const op of ops) {
           if (op.kind === 'claim') {
             const created = model.owner === null;
-            latestClaim = store.claimScopedSession({ ...scope, owner: op.owner });
+            latestClaim = ledger.claimScopedSession({ ...scope, owner: op.owner });
             assert.equal(latestClaim.owner, op.owner);
             assert.equal(latestClaim.created, created, 'created is true only for the row the claim created');
             assert.equal(latestClaim.generation, model.generation + 1, 'every claim takes the next generation');
@@ -235,23 +238,23 @@ test('property: only the current ledger owner can change a scope', async () => {
           const claim = { ...scope, owner: op.owner };
           const ownerMatches = model.owner === op.owner;
           if (op.kind === 'publish') {
-            const written = store.publishScopedSession(claim, { sessionId: op.sessionId });
+            const written = ledger.publishScopedSession(claim, { sessionId: op.sessionId });
             assert.equal(written, ownerMatches, 'only the current owner publishes');
             if (written) { model.sessionId = op.sessionId; model.ready = true; model.synced = 0; }
           } else if (op.kind === 'clear') {
-            const cleared = store.clearScopedSession(claim);
+            const cleared = ledger.clearScopedSession(claim);
             assert.equal(cleared, ownerMatches, 'only the current owner clears');
             if (cleared) { model.sessionId = null; model.ready = false; model.synced = 0; }
           } else if (op.kind === 'advance') {
-            const advanced = store.advanceScopedSessionAcceptance(claim, op.seq);
+            const advanced = ledger.advanceScopedSessionAcceptance(claim, op.seq);
             assert.equal(advanced, ownerMatches, 'only the current owner advances the watermark');
             if (advanced) model.synced = Math.max(model.synced, op.seq);
           } else {
-            const marked = store.markScopedSessionUnresumable(claim);
+            const marked = ledger.markScopedSessionUnresumable(claim);
             assert.equal(marked, ownerMatches, 'only the current owner demotes a session');
             if (marked) model.ready = false;
           }
-          const row = store.getScopedSession(CLAIM);
+          const row = ledger.getScopedSession(CLAIM);
           if (model.owner === null) {
             assert.equal(row, null, 'no write can create a row without a claim');
             continue;
@@ -264,7 +267,7 @@ test('property: only the current ledger owner can change a scope', async () => {
         }
         if (latestClaim) assert.ok(latestClaim.generation >= 1);
       } finally {
-        store.close();
+        ledger.close();
       }
     },
   });

@@ -317,8 +317,8 @@ describe('DshWorkerPool', () => {
     const store = new Store(path.join(config.dataDir, 'state.sqlite3'),
       { debug() {}, info() {}, warn() {}, error() {}, child() { return this; } });
     t.after(() => store.close());
-    const router = store.claimScopedSession({ scopeKey: 'router', kind: 'router', owner: 'router:1' });
-    store.publishScopedSession(router, { sessionId: 'router-session', runtime: 'dsh' });
+    // The router's shared session is generic Core state, not DSH task state.
+    store.setGlobalSession('router-session', 'policy', { runtime: 'dsh', epoch: 1 });
     const book = new DshSessionBook({ client, store });
     const pool = new DshWorkerPool({ client, config, book });
     t.after(() => pool.close());
@@ -345,8 +345,8 @@ describe('DshWorkerPool', () => {
       { debug() {}, info() {}, warn() {}, error() {}, child() { return this; } });
     t.after(() => store.close());
     const book = new DshSessionBook({ client, store });
-    const seed = store.claimScopedSession({ scopeKey: 'task:t2', kind: 'task', taskId: 't2', owner: 'turn-2' });
-    store.publishScopedSession(seed, { sessionId: 'other-task-session' });
+    const seed = book.claimTask('t2', 'turn-2');
+    book.publishTask(seed, { sessionId: 'other-task-session' });
     const pool = new DshWorkerPool({ client, config, book });
     t.after(() => pool.close());
 
