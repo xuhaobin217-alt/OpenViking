@@ -4,6 +4,7 @@
 import { randomUUID } from 'node:crypto';
 import { cognitionHistoryPrefix } from './cognition.mjs';
 import { createRuntimeFactories } from './runtime-factory.mjs';
+import { RUNTIME_LEGACY_CONFIGURED_MODEL_KEYS } from './runtime-adapters.mjs';
 import { metadataTag, receiptIds, withReceiptIds } from './runtime-input.mjs';
 import { docCommentNotice } from './conversation-policy.mjs';
 import { DOC_COMMENT_CONVERSATION } from './lark-doc-comments.mjs';
@@ -39,9 +40,9 @@ function withDocCommentRules(items, config) {
 }
 
 // Whether a manifest model selector names an actual model. Setup writes the bare
-// runtime alias (`"model": "dsh"`), which only names the runtime and leaves the
-// route to the runtime's own default; a selector that names a model keeps the
-// caller in charge of which model runs, so nothing may replace it.
+// runtime alias (`"model": "codex"`), which only names the runtime and leaves
+// the route to the runtime's own default; a selector that names a model keeps
+// the caller in charge of which model runs, so nothing may replace it.
 function selectorNamesModel(value) {
   const raw = String(value ?? '').trim();
   if (!raw) return false;
@@ -51,7 +52,6 @@ function selectorNamesModel(value) {
 }
 
 const CONFIGURED_MODEL_KEY = 'configured_model';
-const LEGACY_DSH_CONFIGURED_MODEL_KEY = 'dsh_configured_model';
 
 function normalizeConfiguredSelector(value) {
   if (!selectorNamesModel(value)) return '';
@@ -61,9 +61,17 @@ function normalizeConfiguredSelector(value) {
 
 function readStoredConfiguredModel(store) {
   const storedRaw = store.getSetting?.(CONFIGURED_MODEL_KEY);
-  const raw = storedRaw !== null && storedRaw !== undefined
-    ? storedRaw
-    : (store.getSetting?.(LEGACY_DSH_CONFIGURED_MODEL_KEY) ?? '');
+  let raw = storedRaw;
+  if (storedRaw === null || storedRaw === undefined) {
+    raw = '';
+    for (const key of RUNTIME_LEGACY_CONFIGURED_MODEL_KEYS) {
+      const legacy = store.getSetting?.(key);
+      if (legacy !== null && legacy !== undefined) {
+        raw = legacy;
+        break;
+      }
+    }
+  }
   return {
     storedRaw,
     raw,
@@ -72,7 +80,7 @@ function readStoredConfiguredModel(store) {
 }
 
 // The provider route a model id is on. The first slash splits it: a route name
-// cannot contain one while a model id may (dsh's `openrouter/deepseek/deepseek-chat`).
+// cannot contain one while a model id may (an adapter's `openrouter/deepseek/deepseek-chat`).
 function routeOf(model) {
   const id = String(model ?? '');
   const slash = id.indexOf('/');
@@ -224,8 +232,8 @@ export class AgentRuntime {
       : '';
     const freshCognition = this.store.hasCognitionRuntime?.() === false;
     // An existing instance with no record yet (the first start after upgrading,
-    // or DSH set up by `ovsa setup`, which never wrote dsh_configured_model)
-    // cannot tell an edited manifest from an unchanged one. A model the runtime
+    // or one set up by `ovsa setup`, which never wrote the legacy configured
+    // model key) cannot tell an edited manifest from an unchanged one. A model the runtime
     // already has stays and the selector is only recorded: re-applying the
     // manifest would undo a /model choice, or bring back a model the owner left
     // because it stopped serving. A runtime with no stored model, or a changed
@@ -266,9 +274,9 @@ export class AgentRuntime {
       return;
     }
     this.backend = this._instantiate(this.runtime, {
-      // A manifest that names only the runtime (`"model": "dsh"`) leaves the
-      // route to that runtime's own default, so startup may adopt a servable one
-      // when the default serves nothing. A manifest that names a model keeps it:
+      // A manifest that names only the runtime (`"model": "<runtime>"`) leaves
+      // the route to that runtime's own default, so startup may adopt a
+      // servable one when the default serves nothing. A manifest that names a model keeps it:
       // start then fails loudly instead of running something else.
       allowModelFallback: !explicitConfiguredModel,
       ...(freshCognition ? { initialModel: freshTarget.model } : {}),
@@ -765,10 +773,10 @@ export class AgentRuntime {
   // A model the live catalog does not list. Structured so callers can tell it
   // from a rejected credential or a gateway outage.
   //
-  // The runtime is a parameter because during a switch `this.runtime` is still the
-  // PREVIOUS runtime: the failure that ended a startup on dsh was reported as
-  // "<previous runtime> model is unavailable", which named the runtime that just stopped
-  // instead of the one that could not start.
+  // The runtime is a parameter because during a switch `this.runtime` is still
+  // the PREVIOUS runtime: a failure that ended a startup of the new runtime was
+  // reported as "<previous runtime> model is unavailable", which named the
+  // runtime that just stopped instead of the one that could not start.
   _unknownModelError(model, runtime = this.runtime) {
     const error = new Error(`${runtime} model is unavailable: ${model}`);
     error.code = 'MODEL_UNAVAILABLE';
@@ -786,9 +794,9 @@ export class AgentRuntime {
       throw new Error('Use /runtime to switch runtimes');
     }
     const requested = selector.qualified ? selector.model : selector.raw;
-    // The rule of the runtime that will serve the id, not the base rule: `+` is
-    // open on DSH because a real dsh route id carries it, and stays closed
-    // everywhere else. The id alone is measured, never a `dsh:` qualifier.
+    // The rule of the runtime that will serve the id, not the base rule: an
+    // adapter may register a wider measured rule for its own route ids. The id
+    // alone is measured, never the runtime qualifier.
     assertModelId(requested, this.runtime);
     const models = await this._listModels();
     if (this.stopping) throw new Error('agent runtime stopped during model transition');
@@ -842,7 +850,7 @@ export class AgentRuntime {
         model, ...(effort === undefined ? {} : { effort: effort ?? '' }),
       });
       // '' is the transports' own spelling for "no override" on the desired
-      // side (and what the store keeps); dsh normalizes it to null itself.
+      // side (and what the store keeps); the backend normalizes it itself.
       this.backend.applySettings({ model, effort: effort ?? '' });
     }
     return { runtimeChanged: false, runtime: this.runtime, model, threadId: this.threadId,
@@ -907,12 +915,12 @@ export class AgentRuntime {
         // proved it serves nothing. A candidate from ANOTHER route is preferred,
         // because the failing route is the least likely to answer.
         const failingRoute = routeOf(target.model);
-        // The runtime's own default, which is now non-empty for dsh (an empty
-        // one was what made /runtime dsh unusable); '' keeps meaning "let the
-        // runtime pick its default" for runtimes that never catalog one. It is
-        // only a candidate when the catalogue did not establish anything, or
-        // when it really lists the default -- otherwise it is the very route
-        // that just failed.
+        // The runtime's own default, which may be non-empty (an empty one was
+        // what made `/runtime <runtime>` unusable before the default existed);
+        // '' keeps meaning "let the runtime pick its default" for runtimes that
+        // never catalog one. It is only a candidate when the catalogue did not
+        // establish anything, or when it really lists the default -- otherwise
+        // it is the very route that just failed.
         const own = canonicalRuntimeModel(definition.id, definition.defaultModel);
         const catalogue = models.filter((model) => typeof model?.id === 'string' && model.id);
         const candidates = [];
@@ -939,7 +947,7 @@ export class AgentRuntime {
       for (;;) {
         if (this.stopping) throw new Error('agent runtime stopped during runtime switch');
         // `null` is "no override"; the transports spell that '' on their own
-        // desired side, and dsh normalizes it back to null.
+        // desired side, and the backend normalizes it back to null.
         staged = this._instantiate(target.runtime, { ...stageOptions,
           allowModelFallback: target.allowModelFallback === true,
           model: target.model,
@@ -966,8 +974,8 @@ export class AgentRuntime {
         if (!staged.state?.connected) throw new Error('target runtime exited before switch commit');
         // The catalogue and the downgrade decision come before any consistency
         // rejection: a runtime that could not serve the requested route may have
-        // started on its own default instead (dsh's initialize ladder does), and
-        // that is exactly the allowed fallback. Rejecting it first failed the
+        // started on its own default instead (an initialize ladder may adopt
+        // one), and that is exactly the allowed fallback. Rejecting it first failed the
         // whole switch after the previous turn had already been interrupted.
         let available = [];
         try { available = await staged.listModels(); } catch {
@@ -977,10 +985,10 @@ export class AgentRuntime {
         if (available.length && target.model && !listed(available, target.model)) {
           // The target may already run a route it adopted from its own catalogue:
           // a handshake that could not start the configured route adopts the
-          // first usable one (dsh does, when the coordinator allowed it). That
-          // route is the only candidate already proved to start here, so taking
-          // it is the fallback -- no second process start, and nothing the live
-          // catalogue has not vouched for.
+          // first usable one when the coordinator allowed it. That route is the
+          // only candidate already proved to start here, so taking it is the
+          // fallback -- no second process start, and nothing the live catalogue
+          // has not vouched for.
           const applied = canonicalRuntimeModel(target.runtime, staged.model ?? '');
           if (target.allowModelFallback && listed(available, applied)) {
             const from = modelFallback?.from ?? target.model;
@@ -993,9 +1001,9 @@ export class AgentRuntime {
             throw this._unknownModelError(target.model, target.runtime);
           }
         }
-        // Compare canonical ids: the runtime reports what it applied (dsh
-        // prefixes a bare alias with its route), the coordinator holds what was
-        // requested. Canonicalizing both keeps a provider-qualified spelling
+        // Compare canonical ids: the runtime reports what it applied (an adapter
+        // may prefix a bare alias with its route), the coordinator holds what
+        // was requested. Canonicalizing both keeps a provider-qualified spelling
         // from failing the switch while still rejecting a different model.
         if (canonicalRuntimeModel(target.runtime, staged.model)
           !== canonicalRuntimeModel(target.runtime, target.model)) {
